@@ -1634,7 +1634,15 @@ nonisolated struct NativeRecipeParser {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             return steps.isEmpty ? [] : [InstructionSection(name: nil, steps: steps)]
         }
-        guard let array = value as? [Any] else { return [] }
+        let array: [Any]
+        if let values = value as? [Any] {
+            array = values
+        } else if let item = value as? [String: Any],
+                  hasInstructionType(item, "howtostep") || hasInstructionType(item, "howtosection") {
+            array = [item]
+        } else {
+            return []
+        }
         var sections: [InstructionSection] = []
         var ungrouped: [String] = []
         for item in array {
@@ -1642,15 +1650,18 @@ nonisolated struct NativeRecipeParser {
                 let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !t.isEmpty { ungrouped.append(t) }
             } else if let dict = item as? [String: Any] {
-                let typeName = ((dict["@type"] as? String) ?? "").lowercased()
-                if typeName.contains("howtosection") {
+                if hasInstructionType(dict, "howtosection") {
                     if !ungrouped.isEmpty {
                         sections.append(InstructionSection(name: nil, steps: ungrouped))
                         ungrouped = []
                     }
                     let sectionName = (dict["name"] as? String)?
                         .trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
-                    let items = dict["itemListElement"] as? [Any] ?? []
+                    let items: [Any]
+                    if let list = dict["itemListElement"] as? [Any] { items = list }
+                    else if let step = dict["itemListElement"] as? [String: Any],
+                            hasInstructionType(step, "howtostep") { items = [step] }
+                    else { items = [] }
                     let steps = items.compactMap { extractStepText($0) }
                     if !steps.isEmpty {
                         sections.append(InstructionSection(name: sectionName, steps: steps))
@@ -1662,6 +1673,15 @@ nonisolated struct NativeRecipeParser {
         }
         if !ungrouped.isEmpty { sections.append(InstructionSection(name: nil, steps: ungrouped)) }
         return sections
+    }
+
+    private func hasInstructionType(_ item: [String: Any], _ expected: String) -> Bool {
+        let types = (item["@type"] as? [String]) ?? (item["@type"] as? String).map { [$0] } ?? []
+        return types.contains { raw in
+            let type = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return type == expected || type == "https://schema.org/" + expected
+                || type == "http://schema.org/" + expected || type == "schema:" + expected
+        }
     }
 
     private func extractStepText(_ item: Any) -> String? {

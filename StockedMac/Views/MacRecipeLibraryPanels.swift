@@ -50,6 +50,7 @@ struct MacLibraryHealthView: View {
     }
 
     var body: some View {
+        let revision = store.recipeContentRevision
         VStack(spacing: 0) {
             MacPanelHeader(title: "Library Health", systemImage: "stethoscope",
                            subtitle: "Finds recipes with missing details so they sort, filter and publish well. Nothing is changed until you edit a recipe.")
@@ -67,7 +68,7 @@ struct MacLibraryHealthView: View {
             }
         }
         .frame(minWidth: 720, idealWidth: 860, minHeight: 520, idealHeight: 640)
-        .task(id: store.recipes.count) { await scan() }
+        .task(id: revision) { await scan(revision: revision) }
     }
 
     private var issueList: some View {
@@ -151,12 +152,18 @@ struct MacLibraryHealthView: View {
         }
     }
 
-    private func scan() async {
+    private func scan(revision: UInt64) async {
+        // Debounce bursts of recipe changes (for example, cloud merge or imports).
+        guard !Task.isCancelled, revision == store.recipeContentRevision else { return }
         isScanning = true
+        do { try await Task.sleep(for: .milliseconds(175)) }
+        catch { return }
+        guard !Task.isCancelled, revision == store.recipeContentRevision else { return }
         let snapshot = store.recipes
         let result = await Task.detached(priority: .utility) { MacRecipeHealth.report(snapshot) }.value
+        guard !Task.isCancelled, revision == store.recipeContentRevision else { return }
         report = result
-        if selectedIssue == nil {
+        if selectedIssue.flatMap({ result.byIssue[$0] })?.isEmpty != false {
             selectedIssue = MacRecipeHealthIssue.allCases.first { !(result.byIssue[$0] ?? []).isEmpty }
         }
         isScanning = false

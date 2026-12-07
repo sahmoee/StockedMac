@@ -94,7 +94,10 @@ final class MacKitchenStore {
 
     var inventory:    [LocalInventoryItem] = []
     var grocery:      [LocalGroceryItem]   = []
-    var recipes:      [UserRecipe]         = []
+    var recipes: [UserRecipe] = [] {
+        didSet { recipeContentRevision &+= 1 }
+    }
+    private(set) var recipeContentRevision: UInt64 = 0
     var savedRecipes: [GeneratedRecipe]    = []
     var plannedMeals: [PlannedMeal]        = []
     var pastMeals:    [LocalPastMeal]      = []
