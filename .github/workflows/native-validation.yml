@@ -26,6 +26,10 @@ jobs:
           xcodebuild -version
       - name: Validate tracked project
         run: plutil -lint StockedMac.xcodeproj/project.pbxproj
+      - name: Run offline recipe interchange checks
+        run: |
+          xcrun swiftc StockedMac/Core/MacRecipeInterchange.swift scripts/test-recipe-interchange.swift -o "$RUNNER_TEMP/stocked-recipe-interchange"
+          "$RUNNER_TEMP/stocked-recipe-interchange"
       - name: Build Mac app and run presentation tests
         run: |
           set -o pipefail

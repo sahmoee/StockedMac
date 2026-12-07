@@ -36,6 +36,12 @@ import Foundation
         for url in ["http://food.example/recipe", "https://user:pass@food.example/x", "https://localhost/image", "https://127.0.0.1/image", "https://[::1]/image", "file:///private/image"] {
             precondition(MacRecipeInterchange.secureURL(url) == nil)
         }
+        let standalone = """
+        {"@type":"Recipe","name":"Single step","recipeIngredient":"1 apple",
+         "recipeInstructions":{"@type":"HowToStep","text":"Slice the apple."}}
+        """
+        let single = try MacRecipeInterchange.decode(Data(standalone.utf8))[0]
+        precondition(single.instructions == ["Slice the apple."])
         let incomplete = try MacRecipeInterchange.decode(Data("{\"@type\":\"Recipe\",\"name\":\"Incomplete\"}".utf8))[0]
         precondition(incomplete.contentProblems.count == 3)
         precondition(incomplete.publicationProblems.count == 1)
