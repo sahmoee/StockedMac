@@ -71,7 +71,6 @@ struct StockedMacApp: App {
                     // File reads, JSON decoding and recipe repair run off the main actor so a large
                     // library never freezes the window; the sync engine still waits for it below.
                     await store.loadInBackground()
-                    recipeInbox.start()
                     MacPublicRecipeSync.shared.start(store: store)
                     // StockedMac is recipe-only. Keep household transport compatible
                     // with iOS while excluding every non-recipe collection.

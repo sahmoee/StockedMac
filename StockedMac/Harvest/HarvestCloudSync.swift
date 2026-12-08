@@ -45,8 +45,8 @@ enum HarvestCloudSync {
               let base = MacWorkerClient.endpoint, base.scheme == "https",
               base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
               let token = publisherToken() else { return nil }
-        return { draft, rightsReference in
-            try await pushImporterDraft(draft, rightsReference: rightsReference, base: base, token: token)
+        return { draft, rightsReference, includeImage in
+            try await pushImporterDraft(draft, rightsReference: rightsReference, includeImage: includeImage, base: base, token: token)
         }
     }
 
@@ -73,10 +73,11 @@ enum HarvestCloudSync {
         return token
     }
 
-    private static func pushImporterDraft(_ draft: RecipeDraft, rightsReference: String, base: URL, token: String) async throws {
+    private static func pushImporterDraft(_ draft: RecipeDraft, rightsReference: String, includeImage: Bool, base: URL, token: String) async throws {
         var recipe = payload(for: draft)
         // Asset bytes and local paths never leave the Mac from this route.
         recipe.removeValue(forKey: "image")
+        if !includeImage { recipe.removeValue(forKey: "imageURL") }
         recipe["portableSource"] = ["catalogueSharingApproved": true]
         recipe["license"] = rightsReference
         let body: [String: Any] = ["schemaVersion": 1, "recipes": [recipe]]

@@ -37,6 +37,8 @@ struct MacImporterView: View {
     @State private var showBatchApproval = false
     @State private var batchRights = ""
     @State private var batchConsent = false
+    @State private var batchImageConsent = false
+    @State private var imageConsent = false
 
     private var ids: [String] { savedIDs.split(separator: "\n").map(String.init) }
     private var sites: [SourceProfile] {
@@ -155,7 +157,7 @@ struct MacImporterView: View {
         .sheet(isPresented: $showSiteSheet) {
             sitesSheet.fileImporter(isPresented: $openSiteFile, allowedContentTypes: [.plainText, .commaSeparatedText], allowsMultipleSelection: false, onCompletion: readList)
         }
-        .sheet(isPresented: $showPortable) { MacRecipeInterchangeView().macThemedSurface() }
+        .sheet(isPresented: $showPortable) { MacRecipeInterchangeView(isExportOnly: true).macThemedSurface() }
         .sheet(isPresented: $showBatchApproval) { batchApprovalSheet }
         .sheet(item: $detail) { recipeDetails($0) }
         .sheet(isPresented: $showHousehold) {
@@ -201,7 +203,7 @@ struct MacImporterView: View {
             }
             if step == .imported {
                 Menu("Options", systemImage: "ellipsis.circle") {
-                    Button("Import / Export Files", systemImage: "doc.badge.arrow.up") { showPortable = true }
+                    Button("Export Existing Recipes", systemImage: "doc.badge.arrow.up") { showPortable = true }
                     Button("Household Sync", systemImage: "person.2") { showHousehold = true }
                 }
             }
@@ -213,7 +215,7 @@ struct MacImporterView: View {
         switch step {
         case .sites: "Scan recipe websites, then choose what to queue."
         case .queue: "Import in batches. Your waiting links stay here when you close the app."
-        case .imported: "Review what was saved. Nothing new is published without approval."
+        case .imported: "Find recipes published to Stocked and your existing saved recipes."
         }
     }
 
@@ -330,20 +332,17 @@ struct MacImporterView: View {
                     }
                     Button(harvest.isPaused ? "Resume" : "Pause") { harvest.togglePause() }
                 }
-                Button("Import Next Batch", systemImage: "arrow.down.circle") { harvest.importURLs() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(harvest.queuedURLs.isEmpty || working)
-                if harvest.importerShareBatchHost != nil {
-                    Menu {
-                        Button("Import & Share…") {
-                            batchRights = ""
-                            batchConsent = false
-                            showBatchApproval = true
-                        }
-                    } label: {
-                        Label("Import options", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
-                    }.disabled(working)
+                Button("Import & Share…", systemImage: "arrow.down.circle") {
+                    batchRights = ""
+                    batchConsent = false
+                    batchImageConsent = false
+                    showBatchApproval = true
                 }
+                .buttonStyle(.borderedProminent)
+                .disabled(harvest.importerShareBatchHost == nil || working)
+            }
+            if let summary = harvest.cloudSyncStatus {
+                Text(summary).font(.caption).foregroundStyle(.secondary)
             }
             if harvest.isImporting || harvest.isBulkVerifying {
                 let progress = harvest.isImporting ? harvest.importProgress : harvest.bulkVerifyProgress
@@ -351,7 +350,11 @@ struct MacImporterView: View {
                     Text("\(progress.completed) of \(progress.total) checked · \(progress.succeeded) succeeded")
                 }
             }
-            if harvest.queuedURLs.isEmpty && harvest.lastFailures.isEmpty {
+            if !harvest.queuedURLs.isEmpty, harvest.importerShareBatchHost == nil, !working {
+                Text("The first link needs review. Use a public HTTPS recipe address without extra parameters, or move a different recipe to the front.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if harvest.queuedURLs.isEmpty && harvest.lastFailures.isEmpty && unresolvedRecipes.isEmpty {
                 ContentUnavailableView("Your Queue Is Empty", systemImage: "tray", description: Text("Select recipes from Sites or paste a recipe URL here."))
                     .accessibilityIdentifier("importer-queue-empty")
             } else {
@@ -382,7 +385,22 @@ struct MacImporterView: View {
                                         Text(failure.reason).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Button("Retry") { harvest.retryFailure(failure) }.disabled(working)
+                                    Button("Queue Again") { harvest.appendImportURLs([failure.url]) }.disabled(working || queued.contains(failure.url))
+                                }
+                            }
+                        }
+                    }
+                    if !unresolvedRecipes.isEmpty {
+                        Section("Review & Delivery") {
+                            ForEach(unresolvedRecipes) { recipe in
+                                let reason = harvest.importerShares[recipe.id]?.reviewReason ?? "Approved. Waiting for catalogue delivery."
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(recipe.title).fontWeight(.medium)
+                                        Text(reason).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Review") { openRecipe(recipe) }
                                 }
                             }
                         }
@@ -398,18 +416,18 @@ struct MacImporterView: View {
     private var batchApprovalSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Import & Share").font(.title2.weight(.semibold))
-            Text("Share eligible recipes from \(harvest.importerShareBatchHost ?? "this site") as they import. Updated recipes and anything unverified stay local.")
+            Text("Share eligible recipes from \(harvest.importerShareBatchHost ?? "this site") as they import. Updated or unverified recipes need review first.")
                 .foregroundStyle(.secondary)
             TextField("Public license URL or rights reference", text: $batchRights)
-            Toggle("I have permission to share each recipe and its image publicly", isOn: $batchConsent)
-                .toggleStyle(.checkbox)
+            Toggle("I have permission to share each recipe publicly", isOn: $batchConsent).toggleStyle(.checkbox)
+            Toggle("Also share images I have permission to publish", isOn: $batchImageConsent).toggleStyle(.checkbox)
             Text("The rights reference will be public. Don’t include private details.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Cancel") { showBatchApproval = false }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Import & Share") {
-                    if harvest.importAndShareBatch(rightsReference: batchRights, rightsConfirmed: batchConsent) {
+                    if harvest.importAndShareBatch(rightsReference: batchRights, rightsConfirmed: batchConsent, includeImages: batchImageConsent) {
                         showBatchApproval = false
                     }
                 }.buttonStyle(.borderedProminent)
@@ -418,18 +436,35 @@ struct MacImporterView: View {
         }.padding(24).frame(width: 510)
     }
 
+    private var unresolvedRecipes: [RecipeDraft] {
+        harvest.recipes.filter { recipe in
+            guard let share = harvest.importerShares[recipe.id] else { return false }
+            return share.sharedAt == nil
+        }
+    }
+
+    private var completedRecipes: [RecipeDraft] {
+        let unresolved = Set(unresolvedRecipes.map(\.id))
+        return harvest.recipes.filter { !unresolved.contains($0.id) }
+    }
+
+    private func openRecipe(_ recipe: RecipeDraft) {
+        sharePermissionConfirmed = false
+        imageConsent = false
+        rightsReference = harvest.importerShares[recipe.id]?.rightsReference ?? ""
+        detail = recipe
+    }
+
     private var importedPage: some View {
         Group {
-            if harvest.recipes.isEmpty {
-                ContentUnavailableView("No Imported Recipes Yet", systemImage: "book", description: Text("Recipes you import appear here for review."))
+            if completedRecipes.isEmpty {
+                ContentUnavailableView("No Published Recipes Yet", systemImage: "book", description: Text("Recipes appear here after catalogue delivery. See Queue for review or delivery status."))
             } else {
                 List {
-                    ForEach(harvest.recipes) { recipe in
+                    ForEach(completedRecipes) { recipe in
                         HStack {
                             Button {
-                                sharePermissionConfirmed = false
-                                rightsReference = harvest.importerShares[recipe.id]?.rightsReference ?? ""
-                                detail = recipe
+                                openRecipe(recipe)
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(recipe.title).fontWeight(.medium)
@@ -437,7 +472,7 @@ struct MacImporterView: View {
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.buttonStyle(.plain)
                             Spacer()
-                            Text(harvest.importerShares[recipe.id]?.sharedAt != nil ? "Shared" : harvest.importerShares[recipe.id] != nil ? "Share Pending" : "On This Mac")
+                            Text(harvest.importerShares[recipe.id]?.sharedAt != nil ? "Published" : "Existing Recipe")
                                 .font(.caption).foregroundStyle(.secondary)
                         }.padding(.vertical, 4)
                     }
@@ -469,19 +504,25 @@ struct MacImporterView: View {
                 ForEach(Array(recipe.warnings.enumerated()), id: \.offset) { _, warning in
                     Label(warning, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
                 }
+                if let issue = harvest.importerShares[recipe.id]?.reviewReason {
+                    Label(issue, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
+                }
                 if harvest.importerShares[recipe.id]?.sharedAt == nil {
                     TextField("Public license URL or rights reference", text: $rightsReference)
-                    Toggle("I have permission to share this recipe and its image publicly", isOn: $sharePermissionConfirmed)
+                    Toggle("I have permission to share this recipe publicly", isOn: $sharePermissionConfirmed)
                         .toggleStyle(.checkbox)
+                    if recipe.image != nil {
+                        Toggle("Also share the image I have permission to publish", isOn: $imageConsent).toggleStyle(.checkbox)
+                    }
                     Button("Approve for Shared Catalogue") {
-                        harvest.approveImporterShare(recipe, rightsReference: rightsReference, rightsConfirmed: sharePermissionConfirmed)
+                        harvest.approveImporterShare(recipe, rightsReference: rightsReference, rightsConfirmed: sharePermissionConfirmed, includeImage: imageConsent)
                     }.disabled(!sharePermissionConfirmed || rightsReference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !recipe.exportProblems.isEmpty || harvest.isCloudSyncing)
-                    Text("The license or rights reference will be public. Don’t include private details. Private imports stay on this Mac.").font(.caption).foregroundStyle(.secondary)
+                    Text("The license or rights reference will be public. Don’t include private details. Recipes that still need approval stay in Queue.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let status = harvest.cloudSyncStatus {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                 }
-                if harvest.importerShares[recipe.id] != nil && harvest.importerShares[recipe.id]?.sharedAt == nil {
+                if let share = harvest.importerShares[recipe.id], share.sharedAt == nil, share.reviewReason == nil {
                     HStack {
                         Button("Retry Sharing") { harvest.retryImporterShares() }
                         Button("Cancel Pending Share") { harvest.cancelImporterShare(recipe.id) }
@@ -540,8 +581,8 @@ struct MacImporterView: View {
     private func count(_ step: Step) -> Int {
         switch step {
         case .sites: sites.count
-        case .queue: harvest.queuedURLCount
-        case .imported: harvest.recipes.count
+        case .queue: harvest.queuedURLCount + unresolvedRecipes.count
+        case .imported: completedRecipes.count
         }
     }
 

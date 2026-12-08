@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 struct MacRecipeInterchangeView: View {
     var inboxReview: MacRecipeInboxReview? = nil
     var connectedRecipe: CooklangFederationRecipe? = nil
+    var isExportOnly = false
     @Environment(MacKitchenStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var rows: [MacInterchangeRecipe] = []
@@ -31,12 +32,12 @@ struct MacRecipeInterchangeView: View {
                 }.keyboardShortcut(.cancelAction)
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), alignment: .leading)], alignment: .leading) {
-                Button("Choose files or archives…") { openFile() }.disabled(busy)
+                if !isExportOnly { Button("Choose files or archives…") { openFile() }.disabled(busy) }
                 Button("Export library as JSON-LD…") { exportLibrary() }.disabled(busy || store.recipes.isEmpty)
                 Button("Export original files…") { exportOriginalFiles() }.disabled(busy)
                 if busy { ProgressView().controlSize(.small) }
             }
-            Text(message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(isExportOnly ? "Save a copy of your existing recipes." : message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !importWarnings.isEmpty {
                 DisclosureGroup("Import notes (\(importWarnings.count))") {
                     ScrollView {

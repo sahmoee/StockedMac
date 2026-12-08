@@ -10,7 +10,7 @@ methods = model.split('    private func loadImporterShares()', 1)[1].split(
     '    /// Pushes every approved', 1)[0]
 value_type = model.split('    struct ImporterShare: Codable', 1)[1].split(
     '    private var importerSharesURL:', 1)[0]
-batch = model.split('    private var nextImporterBatch:', 1)[1].split(
+batch = model.split('    private func nextImporterSiteBatch()', 1)[1].split(
     '    func importURLs(skipVerify:', 1)[0]
 swift = r'''
 import CryptoKit
@@ -22,7 +22,7 @@ struct RecipeDraft: Codable {
     let id: UUID
     var title: String
     let source: Source
-    let image: Image?
+    var image: Image?
     var exportProblems: [String] { title.isEmpty ? ["missing title"] : [] }
 }
 enum CooklangFederationPolicy {
@@ -43,7 +43,7 @@ enum HarvestCloudSync {
 }
 
 @MainActor final class Harness {
-    typealias ImporterPublisher = @MainActor (RecipeDraft, String) async throws -> Void
+    typealias ImporterPublisher = @MainActor (RecipeDraft, String, Bool) async throws -> Void
     var importerShares: [UUID: ImporterShare] = [:]
     var importerSharesLoaded = false
     var importerPublisher: ImporterPublisher?
@@ -53,7 +53,9 @@ enum HarvestCloudSync {
     let importerSharesURL: URL
     let isImporterWorkspace = true
     var isAutopilotRunning = false
-    var importerBatchApproval: (urls: Set<String>, host: String, rights: String)?
+    var importerBatchApproval: (urls: Set<String>, host: String, rights: String, includeImages: Bool)?
+    var errorMessage: String?
+    var importText = ""
     var queue = [String]()
     var importStarts = 0
     struct Coverage {
@@ -62,8 +64,9 @@ enum HarvestCloudSync {
     let coveragePlan = Coverage()
     let settings = (importBatchSize: 2, placeholder: false)
     func parsedImportURLs() -> [String] { queue }
-    func importURLs(skipVerify: Bool) { precondition(skipVerify); importStarts += 1 }
-    private var nextImporterBatch:''' + batch + r'''
+    func beginImport(_ urls: [String]) { precondition(!urls.isEmpty); importStarts += 1 }
+    func persistImportQueue() {}
+    private func nextImporterSiteBatch()''' + batch + r'''
     init(_ url: URL, _ recipes: [RecipeDraft]) {
         importerSharesURL = url
         self.recipes = recipes
@@ -89,7 +92,7 @@ enum HarvestCloudSync {
         let first = Harness(file, [recipe])
         first.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: false)
         precondition(!FileManager.default.fileExists(atPath: file.path))
-        first.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true)
+        first.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true, includeImage: true)
         precondition(first.importerShares[recipe.id]?.sharedAt == nil)
         precondition(first.cloudSyncStatus?.contains("not configured") == true)
 
@@ -97,8 +100,8 @@ enum HarvestCloudSync {
         try second.load()
         precondition(second.importerShares[recipe.id]?.rightsReference == rights)
         var attempts = 0
-        second.importerPublisher = { draft, reference in
-            precondition(draft.id == recipe.id && reference == rights)
+        second.importerPublisher = { draft, reference, withImage in
+            precondition(draft.id == recipe.id && reference == rights && withImage)
             attempts += 1
             throw URLError(.cannotConnectToHost)
         }
@@ -109,47 +112,67 @@ enum HarvestCloudSync {
         try Data("synthetic image changed".utf8).write(to: image)
         second.retryImporterShares()
         await second.waitForRetry()
-        precondition(attempts == 1 && second.importerShares[recipe.id]?.sharedAt == nil)
+        precondition(attempts == 1 && second.importerShares[recipe.id]?.reviewReason?.contains("changed") == true)
 
-        second.importerPublisher = { draft, reference in
+        second.importerPublisher = { draft, reference, withImage in
             attempts += 1
-            precondition(draft.id == recipe.id && reference == rights)
+            precondition(draft.id == recipe.id && reference == rights && withImage)
         }
-        second.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true)
+        second.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true, includeImage: true)
         await second.waitForRetry()
         precondition(attempts == 2 && second.importerShares[recipe.id]?.sharedAt != nil)
 
         let third = Harness(file, [recipe])
         try third.load()
         precondition(third.importerShares[recipe.id]?.sharedAt != nil)
-        third.importerPublisher = { _, _ in preconditionFailure("Published twice") }
+        third.importerPublisher = { _, _, _ in preconditionFailure("Published twice") }
         third.retryImporterShares()
         await third.waitForRetry()
 
         let cancel = Harness(root.appendingPathComponent("cancel-fixture.json"), [recipe])
-        cancel.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true)
+        cancel.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true, includeImage: true)
         cancel.cancelImporterShare(recipe.id)
         let reopened = Harness(cancel.importerSharesURL, [recipe])
         try reopened.load()
-        precondition(reopened.importerShares.isEmpty)
+        precondition(reopened.importerShares[recipe.id]?.reviewReason?.contains("canceled") == true)
         let passwordLink = RecipeDraft(id: UUID(), title: "Private", source: .init(url: "https://kitchen.example/private?token=example", canonicalURL: nil), image: recipe.image)
-        third.approveImporterShare(passwordLink, rightsReference: rights, rightsConfirmed: true)
+        third.approveImporterShare(passwordLink, rightsReference: rights, rightsConfirmed: true, includeImage: true)
         precondition(third.importerShares[passwordLink.id] == nil)
         print("8 Mac outbox cases passed: consent, fail-closed, restart, retry, changed image, receipt, cancellation, private link")
 
         third.queue = ["https://kitchen.example/one", "https://elsewhere.example/two"]
-        precondition(third.importerShareBatchHost == nil)
-        precondition(!third.importAndShareBatch(rightsReference: rights, rightsConfirmed: true))
+        precondition(third.importerShareBatchHost == "kitchen.example")
+        precondition(third.importAndShareBatch(rightsReference: rights, rightsConfirmed: true, includeImages: true))
+        precondition(third.importerBatchApproval?.urls == Set(third.queue.prefix(1)))
+        precondition(third.importText == third.queue[1])
         third.queue = ["https://kitchen.example/one?filter=private"]
         precondition(third.importerShareBatchHost == nil)
         third.queue = ["https://kitchen.example/one", "https://kitchen.example/two", "https://elsewhere.example/later"]
         precondition(third.importerShareBatchHost == "kitchen.example")
-        precondition(!third.importAndShareBatch(rightsReference: "", rightsConfirmed: true))
+        precondition(!third.importAndShareBatch(rightsReference: "", rightsConfirmed: true, includeImages: true))
         precondition(!third.importAndShareBatch(rightsReference: rights, rightsConfirmed: false))
-        precondition(third.importAndShareBatch(rightsReference: rights, rightsConfirmed: true))
-        precondition(third.importStarts == 1)
+        precondition(third.importAndShareBatch(rightsReference: rights, rightsConfirmed: true, includeImages: true))
+        precondition(third.importStarts == 2)
         precondition(third.importerBatchApproval?.urls == Set(third.queue.prefix(2)))
         print("5 batch cases passed: mixed sites, private URL, missing reference, lack of consent, exact next batch")
+
+        let withoutPhoto = RecipeDraft(id: UUID(), title: "Text only", source: recipe.source, image: nil)
+        let badPhoto = RecipeDraft(id: UUID(), title: "Unsafe image", source: recipe.source,
+            image: .init(originalURL: "file:///pictures", localPath: image.path))
+        let textOnly = Harness(root.appendingPathComponent("text-only-fixture.json"), [withoutPhoto, badPhoto])
+        textOnly.approveImporterShare(withoutPhoto, rightsReference: rights, rightsConfirmed: true, includeImage: true)
+        textOnly.approveImporterShare(badPhoto, rightsReference: rights, rightsConfirmed: true, includeImage: true)
+        precondition(textOnly.importerShares[withoutPhoto.id]?.includeImage == false)
+        precondition(textOnly.importerShares[badPhoto.id]?.includeImage == false)
+        var textSent = Set<UUID>()
+        textOnly.importerPublisher = { draft, _, includeImage in
+            precondition(!includeImage)
+            textSent.insert(draft.id)
+        }
+        textOnly.retryImporterShares()
+        await textOnly.waitForRetry()
+        precondition(textSent == Set([withoutPhoto.id, badPhoto.id]))
+        print("2 photo cases passed: missing and unsafe photos do not block text publication")
     }
 }
 '''

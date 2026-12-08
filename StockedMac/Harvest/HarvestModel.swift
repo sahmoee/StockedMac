@@ -12,8 +12,8 @@ private nonisolated struct ImportOutcome: Sendable {
 }
 
 /// One failed import, kept so failures are actionable instead of scrolling away.
-nonisolated struct ImportFailure: Identifiable, Sendable {
-    let id = UUID()
+nonisolated struct ImportFailure: Identifiable, Codable, Sendable {
+    var id = UUID()
     let url: String
     let reason: String
 }
@@ -150,13 +150,15 @@ final class HarvestModel {
     var cloudSyncStatus: String?
     private(set) var importerShares: [UUID: ImporterShare] = [:]
     private var importerSharesLoaded = false
-    typealias ImporterPublisher = @MainActor (RecipeDraft, String) async throws -> Void
+    typealias ImporterPublisher = @MainActor (RecipeDraft, String, Bool) async throws -> Void
     @ObservationIgnored private var importerPublisher: ImporterPublisher?
 
     struct ImporterShare: Codable {
         let approval: String
         let rightsReference: String
         var sharedAt: Date?
+        var reviewReason: String?
+        var includeImage: Bool?
     }
 
     private var importerSharesURL: URL {
@@ -196,7 +198,7 @@ final class HarvestModel {
     @ObservationIgnored private var rotationAddsToQueue = true
     @ObservationIgnored private var rotationRefreshesCache = false
     @ObservationIgnored private var isImporterWorkspace = false
-    @ObservationIgnored private var importerBatchApproval: (urls: Set<String>, host: String, rights: String)?
+    @ObservationIgnored private var importerBatchApproval: (urls: Set<String>, host: String, rights: String, includeImages: Bool)?
     /// Build 101: set when the user presses Stop during autopilot, so the rotation and
     /// mined-import continuation halt instead of rolling on to the next source.
     @ObservationIgnored private var autopilotStopRequested = false
@@ -398,6 +400,7 @@ final class HarvestModel {
             if isImporterWorkspace {
                 do {
                     try loadImporterShares()
+                    loadImporterLinkFailures()
                     retryImporterShares()
                 } catch {
                     cloudSyncStatus = "Could not read shared catalogue approvals. No recipes were shared."
@@ -612,34 +615,41 @@ final class HarvestModel {
 
     // MARK: - Import
 
-    private var nextImporterBatch: [String] {
+    private func nextImporterSiteBatch() -> (host: String, urls: [String])? {
         let ordered = coveragePlan.prioritized(parsedImportURLs()) { [$0] }
-        return Array(ordered.prefix(min(2_000, max(1, settings.importBatchSize))))
+        guard let first = ordered.first, let host = importerPublicShareURL(first)?.host?.lowercased() else { return nil }
+        let eligible = ordered.filter { importerPublicShareURL($0)?.host?.lowercased() == host }
+        let batch = Array(eligible.prefix(min(2_000, max(1, settings.importBatchSize))))
+        return (host, batch)
     }
 
-    var importerShareBatchHost: String? {
-        let batch = nextImporterBatch
-        let urls = batch.compactMap { CooklangFederationPolicy.publicURL($0) }
-        guard !urls.isEmpty, batch.count == urls.count,
-              urls.allSatisfy({ $0.query == nil && $0.fragment == nil }),
-              let host = urls.first?.host?.lowercased(),
-              urls.allSatisfy({ $0.host?.lowercased() == host }) else { return nil }
-        return host
-    }
+    var importerShareBatchHost: String? { nextImporterSiteBatch()?.host }
 
-    func importAndShareBatch(rightsReference: String, rightsConfirmed: Bool) -> Bool {
+    func importAndShareBatch(rightsReference: String, rightsConfirmed: Bool, includeImages: Bool = false) -> Bool {
         let rights = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isImporterWorkspace, !isAutopilotRunning, rightsConfirmed,
               !rights.isEmpty, rights.utf8.count <= 512, !rights.contains(where: \.isNewline),
-              let host = importerShareBatchHost else { return false }
-        importerBatchApproval = (Set(nextImporterBatch), host, rights)
-        // Sharing eligibility is verified against the complete parsed draft below.
-        // A separate discovery verification pass cannot add to this approved snapshot.
-        importURLs(skipVerify: true)
+              let batch = nextImporterSiteBatch() else { return false }
+        do {
+            try loadImporterShares()
+            try saveImporterShares(importerShares)
+        } catch {
+            errorMessage = "This Mac couldn’t save the recipe review queue. No recipe pages were imported."
+            return false
+        }
+        let selected = Set(batch.urls)
+        importerBatchApproval = (selected, batch.host, rights, includeImages)
+        importText = parsedImportURLs().filter { !selected.contains($0) }.joined(separator: "\n")
+        persistImportQueue()
+        beginImport(batch.urls)
         return true
     }
 
     func importURLs(skipVerify: Bool = false) {
+        guard !isImporterWorkspace else {
+            errorMessage = "Use Import & Share and confirm rights for the next source batch."
+            return
+        }
         // "Verify before import" runs the queue through the page detector first, so a
         // pasted category page never becomes a half-parsed draft somebody has to delete.
         if settings.verifyBeforeImport, !skipVerify, !isRetryPass {
@@ -677,6 +687,7 @@ final class HarvestModel {
     /// verified recipe can be pulled in without a round-trip through the
     /// Import text box.
     func importDirect(_ rawURLs: [String], parserModeOverride: ParserMode? = nil) {
+        guard !isImporterWorkspace else { return }
         var seen = Set<String>()
         let urls = coveragePlan.prioritized(rawURLs) { [$0] }
             .compactMap { try? URLSafety.validatedRemoteURL($0) }
@@ -836,7 +847,7 @@ final class HarvestModel {
         if !isRetryPass {
             pendingAutoApproval.removeAll()
             retryQueue.removeAll()
-            lastFailures.removeAll()
+            if !isImporterWorkspace { lastFailures.removeAll() }
             lastImportSummary = nil
             autoApprovedThisRun = 0
             minedURLs.removeAll()
@@ -852,7 +863,10 @@ final class HarvestModel {
         )
         statusMessage = "Importing \(urls.count) recipe\(urls.count == 1 ? "" : "s")…"
         var importSettings = settings
-        if isImporterWorkspace { importSettings.useWorkerFallback = false }
+        if isImporterWorkspace {
+            importSettings.useWorkerFallback = false
+            importSettings.requireImageForImport = false
+        }
         let activeSettings = importSettings
         let concurrency = max(1, min(activeSettings.maximumConcurrentJobs, 8))
         let coordinator = coordinator
@@ -940,7 +954,9 @@ final class HarvestModel {
             self.importProgress.currentURL = nil
             self.statusMessage = cancelled
                 ? "Import canceled after \(self.importProgress.completed) of \(self.importProgress.total)"
-                : "Imported \(self.importProgress.succeeded), failed \(self.importProgress.failed)"
+                : self.isImporterWorkspace
+                    ? "Checked \(self.importProgress.completed) recipe pages"
+                    : "Imported \(self.importProgress.succeeded), failed \(self.importProgress.failed)"
             self.importTask = nil
             if cancelled {
                 self.retroactiveRunActive = false
@@ -991,6 +1007,10 @@ final class HarvestModel {
     }
 
     private func record(_ outcome: ImportOutcome) {
+        let existingFailure = isImporterWorkspace && lastFailures.contains(where: { $0.url == outcome.url })
+        defer {
+            if isImporterWorkspace, outcome.detail == nil || existingFailure { persistImporterLinkFailures() }
+        }
         activeImportPending.remove(outcome.url)
         attemptedURLsThisSession.insert(outcome.url)
         if activeRetroactiveRefresh.contains(outcome.url), outcome.error != "Canceled" {
@@ -1004,6 +1024,7 @@ final class HarvestModel {
         importProgress.currentURL = outcome.url
         let host = URL(string: outcome.url)?.host?.lowercased()
         if let detail = outcome.detail {
+            if isImporterWorkspace, existingFailure { lastFailures.removeAll { $0.url == outcome.url } }
             if let host { hostFailureStreaks[host] = 0 }
             importProgress.succeeded += 1
             var message = detail.wasUpdate
@@ -1035,16 +1056,26 @@ final class HarvestModel {
                 pendingAutoApproval.insert(detail.recipe.id)
                 message += " • auto-approved"
             }
-            if let approval = importerBatchApproval, approval.urls.contains(outcome.url),
-               !detail.wasUpdate, detail.duplicateTitles.isEmpty,
-               !detail.recipe.standards.checks.isEmpty, detail.recipe.standards.requiredPassed,
-               CooklangFederationPolicy.publicURL(detail.recipe.source.url)?.host?.lowercased() == approval.host,
-               detail.recipe.source.canonicalURL.map({ CooklangFederationPolicy.publicURL($0)?.host?.lowercased() == approval.host }) != false {
-                do {
-                    try saveImporterApproval(detail.recipe, rightsReference: approval.rights)
-                    message += " · share queued"
-                } catch {
-                    log(.warning, "Imported privately: \(error.localizedDescription)", url: outcome.url)
+            if isImporterWorkspace {
+                let draft = detail.recipe
+                if let approval = importerBatchApproval, approval.urls.contains(outcome.url),
+                   !detail.wasUpdate, detail.duplicateTitles.isEmpty,
+                   draft.exportProblems.isEmpty,
+                   CooklangFederationPolicy.publicURL(draft.source.url)?.host?.lowercased() == approval.host,
+                   draft.source.canonicalURL.map({ CooklangFederationPolicy.publicURL($0)?.host?.lowercased() == approval.host }) != false {
+                    do {
+                        try saveImporterApproval(draft, rightsReference: approval.rights, includeImage: approval.includeImages)
+                        message = "Ready to share: \(draft.title)"
+                    } catch {
+                        saveImporterReview(draft.id, reason: error.localizedDescription)
+                        message = "Needs review: \(draft.title)"
+                    }
+                } else {
+                    let reason = detail.wasUpdate ? "An existing recipe changed. Review the new content and its permission."
+                        : !detail.duplicateTitles.isEmpty ? "This looks like a duplicate. Check the recipe and its original source."
+                        : "The source, image or recipe content could not be verified."
+                    saveImporterReview(draft.id, reason: reason)
+                    message = "Needs review: \(draft.title)"
                 }
             }
             log(detail.duplicateTitles.isEmpty ? .success : .warning, message, url: outcome.url)
@@ -1057,6 +1088,7 @@ final class HarvestModel {
             persistMinedLinks(outcome.mined, for: outcome.url)
             if isImporterWorkspace {
                 log(.info, "Category page cached. Scan this listing in Sites to choose recipes.", url: outcome.url)
+                lastFailures.removeAll { $0.url == outcome.url }
                 lastFailures.append(ImportFailure(url: outcome.url, reason: "This is a category page. Add it in Sites to select recipes."))
             } else {
                 let added = prependImportURLs(outcome.mined)
@@ -1093,7 +1125,7 @@ final class HarvestModel {
             if Self.isRateLimited(outcome.error) {
                 deferURLToQueueBack(outcome.url)
                 log(.warning, "Rate limited; moved this URL to the back of the queue instead of retrying in a loop.", url: outcome.url)
-            } else if settings.retryFailedImports, !isRetryPass, Self.isRetryable(outcome.error) {
+            } else if !isImporterWorkspace, settings.retryFailedImports, !isRetryPass, Self.isRetryable(outcome.error) {
                 retryQueue.append(outcome.url)
             } else if !lastFailures.contains(where: { $0.url == outcome.url }) {
                 lastFailures.append(ImportFailure(url: outcome.url, reason: outcome.error ?? "Import failed"))
@@ -1217,7 +1249,8 @@ final class HarvestModel {
         // what the user should see is the recipes it turned up, not the pages it visited.
         // The run in one line, kept until the next run starts.
         let approvalSummary = isImporterWorkspace ? "" : " · auto-approved \(autoApprovedThisRun)"
-        lastImportSummary = "Imported \(importProgress.succeeded)\(approvalSummary) · failed \(importProgress.failed)"
+        let action = isImporterWorkspace ? "Parsed" : "Imported"
+        lastImportSummary = "\(action) \(importProgress.succeeded)\(approvalSummary) · failed \(importProgress.failed)"
             + (skippedByBreaker > 0 ? " · \(skippedByBreaker) skipped by the circuit breaker" : "")
             + (lastFailures.isEmpty ? "" : " — the failures are listed below with retry.")
 
@@ -3164,6 +3197,21 @@ final class HarvestModel {
         return fixed
     }
 
+    private var importerLinkFailuresURL: URL {
+        paths.root.appendingPathComponent("importer-review-links.json")
+    }
+
+    private func loadImporterLinkFailures() {
+        guard let data = try? Data(contentsOf: importerLinkFailuresURL) else { return }
+        do { lastFailures = try JSONDecoder().decode([ImportFailure].self, from: data) }
+        catch { cloudSyncStatus = "Could not load the unresolved recipe links." }
+    }
+
+    private func persistImporterLinkFailures() {
+        do { try JSONEncoder().encode(lastFailures).write(to: importerLinkFailuresURL, options: .atomic) }
+        catch { cloudSyncStatus = "Could not save the unresolved recipe links." }
+    }
+
     private func loadImporterShares() throws {
         guard !importerSharesLoaded else { return }
         do {
@@ -3180,42 +3228,66 @@ final class HarvestModel {
         importerShares = records
     }
 
-    private func importerApproval(_ draft: RecipeDraft, rightsReference: String) throws -> String {
-        func isEligibleURL(_ raw: String) -> Bool {
-            guard let url = CooklangFederationPolicy.publicURL(raw) else { return false }
-            return url.query == nil && url.fragment == nil
-        }
+    private func importerPublicShareURL(_ raw: String) -> URL? {
+        guard let url = CooklangFederationPolicy.publicURL(raw), url.query == nil, url.fragment == nil else { return nil }
+        return url
+    }
+
+    private func importerApproval(_ draft: RecipeDraft, rightsReference: String, includeImage: Bool) throws -> String {
         guard !rightsReference.isEmpty, rightsReference.utf8.count <= 512,
               !rightsReference.contains(where: \.isNewline),
-              isEligibleURL(draft.source.url),
-              draft.source.canonicalURL.map(isEligibleURL) != false,
-              draft.exportProblems.isEmpty,
-              let approvedImage = draft.image, approvedImage.hasLocalFile,
-              isEligibleURL(approvedImage.originalURL),
-              let file = approvedImage.localPath else {
-            throw MacServiceError.invalidRequest("Approval requires a public license or rights reference, a complete recipe, and public HTTPS recipe and image links without tracking or sign-in details.")
+              importerPublicShareURL(draft.source.url) != nil,
+              draft.source.canonicalURL.map({ importerPublicShareURL($0) != nil }) != false,
+              draft.exportProblems.isEmpty else {
+            throw MacServiceError.invalidRequest("Approval requires a public license or rights reference, a complete recipe, and a public HTTPS recipe link without tracking or sign-in details.")
+        }
+        var item = draft
+        var imageHash = ""
+        if includeImage {
+            guard let image = draft.image, image.hasLocalFile,
+                  importerPublicShareURL(image.originalURL) != nil, let file = image.localPath else {
+                throw MacServiceError.invalidRequest("Review the recipe again: the approved image is unavailable.")
+            }
+            let data = try Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe)
+            imageHash = Hashing.sha256(data.base64EncodedString())
+        } else {
+            item.image = nil
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        let recipe = try encoder.encode(draft)
-        let image = try Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe)
-        return Hashing.sha256(recipe.base64EncodedString() + "." + Hashing.sha256(image.base64EncodedString()) + "." + rightsReference)
+        let recipe = try encoder.encode(item)
+        return Hashing.sha256(recipe.base64EncodedString() + "." + imageHash + "." + rightsReference)
     }
 
-    private func saveImporterApproval(_ draft: RecipeDraft, rightsReference: String) throws {
+    private func saveImporterApproval(_ draft: RecipeDraft, rightsReference: String, includeImage: Bool) throws {
         try loadImporterShares()
         let reference = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let approval = try importerApproval(draft, rightsReference: reference)
+        // An unsuitable image must not block text that has its own permission.
+        let imageApproval = includeImage ? (try? importerApproval(draft, rightsReference: reference, includeImage: true)) : nil
+        let withImage = imageApproval != nil
+        let approval = try imageApproval ?? importerApproval(draft, rightsReference: reference, includeImage: false)
         guard importerShares[draft.id]?.approval != approval else { return }
         var records = importerShares
-        records[draft.id] = ImporterShare(approval: approval, rightsReference: reference)
+        records[draft.id] = ImporterShare(approval: approval, rightsReference: reference, includeImage: withImage)
         try saveImporterShares(records)
     }
 
-    func approveImporterShare(_ draft: RecipeDraft, rightsReference: String, rightsConfirmed: Bool) {
+    private func saveImporterReview(_ id: UUID, reason: String) {
+        do {
+            try loadImporterShares()
+            var records = importerShares
+            records[id] = ImporterShare(approval: "", rightsReference: "", reviewReason: reason)
+            try saveImporterShares(records)
+        } catch {
+            importerShares[id] = ImporterShare(approval: "", rightsReference: "", reviewReason: reason)
+            cloudSyncStatus = "Could not save this recipe’s review status: \(error.localizedDescription)"
+        }
+    }
+
+    func approveImporterShare(_ draft: RecipeDraft, rightsReference: String, rightsConfirmed: Bool, includeImage: Bool = false) {
         guard rightsConfirmed, !isCloudSyncing else { return }
         do {
-            try saveImporterApproval(draft, rightsReference: rightsReference)
+            try saveImporterApproval(draft, rightsReference: rightsReference, includeImage: includeImage)
             cloudSyncStatus = importerShares[draft.id]?.sharedAt == nil ? "Approval saved. Recipe is queued for the shared catalogue." : "This recipe is already shared."
             retryImporterShares()
         } catch {
@@ -3224,21 +3296,14 @@ final class HarvestModel {
     }
 
     func cancelImporterShare(_ id: UUID) {
-        guard !isCloudSyncing,
-              let approval = importerShares[id], approval.sharedAt == nil else { return }
-        do {
-            var records = importerShares
-            records.removeValue(forKey: id)
-            try saveImporterShares(records)
-            cloudSyncStatus = "Pending share canceled. The recipe stays on this Mac."
-        } catch {
-            cloudSyncStatus = error.localizedDescription
-        }
+        guard !isCloudSyncing, let approval = importerShares[id],
+              approval.sharedAt == nil, approval.reviewReason == nil else { return }
+        saveImporterReview(id, reason: "Sharing was canceled. Confirm permission again to continue.")
     }
 
     func retryImporterShares() {
         guard !isCloudSyncing, importerSharesLoaded else { return }
-        let pending = importerShares.filter { $0.value.sharedAt == nil }
+        let pending = importerShares.filter { $0.value.sharedAt == nil && $0.value.reviewReason == nil }
         guard !pending.isEmpty else { return }
         // Delivery is gated by the authenticated catalogue management contract. The
         // older generic Worker key and historical approved list are not permission.
@@ -3252,11 +3317,12 @@ final class HarvestModel {
             var shared = 0
             for (id, approval) in pending.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
                 guard let draft = recipes.first(where: { $0.id == id }),
-                      (try? importerApproval(draft, rightsReference: approval.rightsReference)) == approval.approval else {
-                    continue // Editing the recipe or its image requires fresh approval.
+                      (try? importerApproval(draft, rightsReference: approval.rightsReference, includeImage: approval.includeImage == true)) == approval.approval else {
+                    saveImporterReview(id, reason: "The recipe or its image changed. Confirm permission again.")
+                    continue
                 }
                 do {
-                    try await importerPublisher(draft, approval.rightsReference)
+                    try await importerPublisher(draft, approval.rightsReference, approval.includeImage == true)
                     var records = importerShares
                     records[id]?.sharedAt = Date()
                     try saveImporterShares(records)
@@ -3266,7 +3332,7 @@ final class HarvestModel {
                     break
                 }
             }
-            let remaining = importerShares.values.filter { $0.sharedAt == nil }.count
+            let remaining = importerShares.values.filter { $0.sharedAt == nil && $0.reviewReason == nil }.count
             cloudSyncStatus = remaining == 0 ? "\(shared) added to the shared catalogue." : "\(shared) shared; \(remaining) pending. Retry delivery or review changed recipes."
         }
     }

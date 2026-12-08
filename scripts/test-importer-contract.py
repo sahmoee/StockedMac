@@ -77,11 +77,14 @@ assert 'kSecAttrSynchronizable as String: false' in transport
 assert 'completionHandler(nil)' in transport and '"harvest/approved-cache"' in transport
 assert 'recipe.removeValue(forKey: "image")' in transport
 assert 'receipt["stored"] as? Int == 1' in transport and 'receipt["duplicatesSkipped"] as? Int == 1' in transport
-assert 'importerBatchApproval = (Set(nextImporterBatch), host, rights)' in model
+assert 'importerBatchApproval = (selected, batch.host, rights, includeImages)' in model
+assert 'saveImporterReview(draft.id, reason: reason)' in model and 'persistImporterLinkFailures()' in model
+assert 'Button("Import & Share…"' in view and 'Import Next Batch' not in view
+assert 'if !includeImage { recipe.removeValue(forKey: "imageURL") }' in transport
 assert 'approval.urls.contains(outcome.url)' in model and '!detail.wasUpdate' in model
 assert 'importSettings.useWorkerFallback = false' in model
 with tempfile.TemporaryDirectory(prefix='stocked-importer-contract.') as folder:
     path = Path(folder) / 'main.swift'
     path.write_text(swift)
     subprocess.run(['xcrun', 'swift', str(path)], check=True)
-print('11 source integration and no-network publishing invariants passed')
+print('14 source integration and no-network publishing invariants passed')
