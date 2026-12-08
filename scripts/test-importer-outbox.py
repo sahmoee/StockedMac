@@ -38,6 +38,7 @@ enum Hashing {
     static func sha256(_ value: String) -> String { SHA256.hash(data: Data(value.utf8)).description }
 }
 enum MacRecipeImagePolicy {''' + photo_policy + r'''
+    static func isVerifiedCatalogueImage(_ data: Data) -> Bool { data.first == 1 || data.first == 2 }
 }
 enum MacServiceError: Error {
     case invalidRequest(String)
@@ -88,7 +89,7 @@ enum HarvestCloudSync {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let file = root.appendingPathComponent("outbox.json")
         let image = root.appendingPathComponent("image-fixture")
-        try Data("synthetic image".utf8).write(to: image)
+        try Data(repeating: 1, count: 5_000).write(to: image)
         let recipe = RecipeDraft(id: UUID(), title: "Synthetic lunch",
                                  source: .init(url: "https://kitchen.example/lunch", canonicalURL: nil),
                                  image: .init(originalURL: "https://kitchen.example/image.jpg", localPath: image.path))
@@ -113,7 +114,7 @@ enum HarvestCloudSync {
         await second.waitForRetry()
         precondition(attempts == 1 && second.importerShares[recipe.id]?.sharedAt == nil)
 
-        try Data("synthetic image changed".utf8).write(to: image)
+        try Data(repeating: 2, count: 5_000).write(to: image)
         second.retryImporterShares()
         await second.waitForRetry()
         precondition(attempts == 1 && second.importerShares[recipe.id]?.reviewReason?.contains("changed") == true)

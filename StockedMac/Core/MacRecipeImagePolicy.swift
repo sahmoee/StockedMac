@@ -56,6 +56,20 @@ nonisolated enum MacRecipeImagePolicy {
         return min(width, height) >= 120
     }
 
+    /// Catalogue approval validates complete locally cached photo bytes without
+    /// another network fetch. Decode only a bounded thumbnail to cap memory.
+    static func isVerifiedCatalogueImage(_ data: Data) -> Bool {
+        guard data.count <= 12_000_000, isUsable(data),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return false }
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 120,
+        ] as CFDictionary
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options) != nil
+    }
+
     static func download(_ rawURL: String, referer: String? = nil) async throws -> Data {
         guard isLikelyRecipeImageURL(rawURL, sourceURL: referer), let url = URL(string: rawURL) else {
             throw CompanionError.invalidURL(rawURL)

@@ -3242,13 +3242,19 @@ final class HarvestModel {
               draft.exportProblems.isEmpty else {
             throw MacServiceError.invalidRequest("Approval requires a public license or rights reference, a complete recipe, and a public HTTPS recipe link without tracking or sign-in details.")
         }
-        guard let image = draft.image, image.hasLocalFile,
+        guard let image = draft.image,
               importerPublicShareURL(image.originalURL) != nil,
               MacRecipeImagePolicy.isLikelyRecipeImageURL(image.originalURL, sourceURL: draft.source.url),
               let file = image.localPath else {
             throw MacServiceError.invalidRequest("A licensed, publicly available recipe photo is required to share.")
         }
-        let data = try Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe)
+        let photoFile = URL(fileURLWithPath: file)
+        let size = try photoFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard (4_097...12_000_000).contains(size),
+              let data = try? Data(contentsOf: photoFile, options: .mappedIfSafe),
+              MacRecipeImagePolicy.isVerifiedCatalogueImage(data) else {
+            throw MacServiceError.invalidRequest("The cached photo does not decode as a complete recipe image.")
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let recipe = try encoder.encode(draft)
