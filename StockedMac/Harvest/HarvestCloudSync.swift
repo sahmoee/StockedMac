@@ -21,6 +21,7 @@
 import Foundation
 import ImageIO
 import Security
+import LocalAuthentication
 
 @MainActor
 enum HarvestCloudSync {
@@ -50,13 +51,15 @@ enum HarvestCloudSync {
     }
 
     private static func publisherToken() -> String? {
+        let context = LAContext()
+        context.interactionNotAllowed = true
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.sowens.stockedmac.recipe-catalogue",
             kSecAttrAccount as String: "operator-publisher",
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecReturnData as String: true,
-            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
+            kSecUseAuthenticationContext as String: context,
             kSecAttrSynchronizable as String: false
         ]
         var result: CFTypeRef?

@@ -196,6 +196,7 @@ final class HarvestModel {
     @ObservationIgnored private var rotationAddsToQueue = true
     @ObservationIgnored private var rotationRefreshesCache = false
     @ObservationIgnored private var isImporterWorkspace = false
+    @ObservationIgnored private var importerBatchApproval: (urls: Set<String>, host: String, rights: String)?
     /// Build 101: set when the user presses Stop during autopilot, so the rotation and
     /// mined-import continuation halt instead of rolling on to the next source.
     @ObservationIgnored private var autopilotStopRequested = false
@@ -611,6 +612,33 @@ final class HarvestModel {
 
     // MARK: - Import
 
+    private var nextImporterBatch: [String] {
+        let ordered = coveragePlan.prioritized(parsedImportURLs()) { [$0] }
+        return Array(ordered.prefix(min(2_000, max(1, settings.importBatchSize))))
+    }
+
+    var importerShareBatchHost: String? {
+        let batch = nextImporterBatch
+        let urls = batch.compactMap { CooklangFederationPolicy.publicURL($0) }
+        guard !urls.isEmpty, batch.count == urls.count,
+              urls.allSatisfy({ $0.query == nil && $0.fragment == nil }),
+              let host = urls.first?.host?.lowercased(),
+              urls.allSatisfy({ $0.host?.lowercased() == host }) else { return nil }
+        return host
+    }
+
+    func importAndShareBatch(rightsReference: String, rightsConfirmed: Bool) -> Bool {
+        let rights = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isImporterWorkspace, !isAutopilotRunning, rightsConfirmed,
+              !rights.isEmpty, rights.utf8.count <= 512, !rights.contains(where: \.isNewline),
+              let host = importerShareBatchHost else { return false }
+        importerBatchApproval = (Set(nextImporterBatch), host, rights)
+        // Sharing eligibility is verified against the complete parsed draft below.
+        // A separate discovery verification pass cannot add to this approved snapshot.
+        importURLs(skipVerify: true)
+        return true
+    }
+
     func importURLs(skipVerify: Bool = false) {
         // "Verify before import" runs the queue through the page detector first, so a
         // pasted category page never becomes a half-parsed draft somebody has to delete.
@@ -823,7 +851,9 @@ final class HarvestModel {
             completed: 0, total: urls.count, succeeded: 0, failed: 0, currentURL: nil
         )
         statusMessage = "Importing \(urls.count) recipe\(urls.count == 1 ? "" : "s")…"
-        let activeSettings = settings
+        var importSettings = settings
+        if isImporterWorkspace { importSettings.useWorkerFallback = false }
+        let activeSettings = importSettings
         let concurrency = max(1, min(activeSettings.maximumConcurrentJobs, 8))
         let coordinator = coordinator
         let store = recipeStore
@@ -844,6 +874,7 @@ final class HarvestModel {
                 }
             }
             guard !urls.isEmpty else {
+                self?.importerBatchApproval = nil
                 self?.isImporting = false
                 self?.statusMessage = "Everything queued is already in the library."
                 self?.importTask = nil
@@ -904,6 +935,7 @@ final class HarvestModel {
 
             guard let self else { return }
             let cancelled = Task.isCancelled
+            self.importerBatchApproval = nil
             self.isImporting = false
             self.importProgress.currentURL = nil
             self.statusMessage = cancelled
@@ -1002,6 +1034,18 @@ final class HarvestModel {
                !settings.requireStandardsForAutoApprove || detail.recipe.standards.requiredPassed {
                 pendingAutoApproval.insert(detail.recipe.id)
                 message += " • auto-approved"
+            }
+            if let approval = importerBatchApproval, approval.urls.contains(outcome.url),
+               !detail.wasUpdate, detail.duplicateTitles.isEmpty,
+               !detail.recipe.standards.checks.isEmpty, detail.recipe.standards.requiredPassed,
+               CooklangFederationPolicy.publicURL(detail.recipe.source.url)?.host?.lowercased() == approval.host,
+               detail.recipe.source.canonicalURL.map({ CooklangFederationPolicy.publicURL($0)?.host?.lowercased() == approval.host }) != false {
+                do {
+                    try saveImporterApproval(detail.recipe, rightsReference: approval.rights)
+                    message += " · share queued"
+                } catch {
+                    log(.warning, "Imported privately: \(error.localizedDescription)", url: outcome.url)
+                }
             }
             log(detail.duplicateTitles.isEmpty ? .success : .warning, message, url: outcome.url)
             // Approved catalogue updates are published by the bounded batch sync below;
@@ -1151,6 +1195,7 @@ final class HarvestModel {
             }
         }
         await reload()
+        if isImporterWorkspace { retryImporterShares() }
 
         if !retryQueue.isEmpty {
             let retries = retryQueue
@@ -3157,17 +3202,20 @@ final class HarvestModel {
         return Hashing.sha256(recipe.base64EncodedString() + "." + Hashing.sha256(image.base64EncodedString()) + "." + rightsReference)
     }
 
+    private func saveImporterApproval(_ draft: RecipeDraft, rightsReference: String) throws {
+        try loadImporterShares()
+        let reference = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
+        let approval = try importerApproval(draft, rightsReference: reference)
+        guard importerShares[draft.id]?.approval != approval else { return }
+        var records = importerShares
+        records[draft.id] = ImporterShare(approval: approval, rightsReference: reference)
+        try saveImporterShares(records)
+    }
+
     func approveImporterShare(_ draft: RecipeDraft, rightsReference: String, rightsConfirmed: Bool) {
         guard rightsConfirmed, !isCloudSyncing else { return }
         do {
-            try loadImporterShares()
-            let reference = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
-            let approval = try importerApproval(draft, rightsReference: reference)
-            if importerShares[draft.id]?.approval != approval {
-                var records = importerShares
-                records[draft.id] = ImporterShare(approval: approval, rightsReference: reference)
-                try saveImporterShares(records)
-            }
+            try saveImporterApproval(draft, rightsReference: rightsReference)
             cloudSyncStatus = importerShares[draft.id]?.sharedAt == nil ? "Approval saved. Recipe is queued for the shared catalogue." : "This recipe is already shared."
             retryImporterShares()
         } catch {

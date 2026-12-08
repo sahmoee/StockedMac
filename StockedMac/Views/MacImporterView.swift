@@ -34,6 +34,9 @@ struct MacImporterView: View {
     @State private var detail: RecipeDraft?
     @State private var sharePermissionConfirmed = false
     @State private var rightsReference = ""
+    @State private var showBatchApproval = false
+    @State private var batchRights = ""
+    @State private var batchConsent = false
 
     private var ids: [String] { savedIDs.split(separator: "\n").map(String.init) }
     private var sites: [SourceProfile] {
@@ -153,6 +156,7 @@ struct MacImporterView: View {
             sitesSheet.fileImporter(isPresented: $openSiteFile, allowedContentTypes: [.plainText, .commaSeparatedText], allowsMultipleSelection: false, onCompletion: readList)
         }
         .sheet(isPresented: $showPortable) { MacRecipeInterchangeView().macThemedSurface() }
+        .sheet(isPresented: $showBatchApproval) { batchApprovalSheet }
         .sheet(item: $detail) { recipeDetails($0) }
         .sheet(isPresented: $showHousehold) {
             VStack(alignment: .trailing, spacing: 0) {
@@ -329,6 +333,17 @@ struct MacImporterView: View {
                 Button("Import Next Batch", systemImage: "arrow.down.circle") { harvest.importURLs() }
                     .buttonStyle(.borderedProminent)
                     .disabled(harvest.queuedURLs.isEmpty || working)
+                if harvest.importerShareBatchHost != nil {
+                    Menu {
+                        Button("Import & Share…") {
+                            batchRights = ""
+                            batchConsent = false
+                            showBatchApproval = true
+                        }
+                    } label: {
+                        Label("Import options", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                    }.disabled(working)
+                }
             }
             if harvest.isImporting || harvest.isBulkVerifying {
                 let progress = harvest.isImporting ? harvest.importProgress : harvest.bulkVerifyProgress
@@ -378,6 +393,29 @@ struct MacImporterView: View {
                 Button("Undo Queue Change") { harvest.undoQueueChange() }
             }
         }.padding(24)
+    }
+
+    private var batchApprovalSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Import & Share").font(.title2.weight(.semibold))
+            Text("Share eligible recipes from \(harvest.importerShareBatchHost ?? "this site") as they import. Updated recipes and anything unverified stay local.")
+                .foregroundStyle(.secondary)
+            TextField("Public license URL or rights reference", text: $batchRights)
+            Toggle("I have permission to share each recipe and its image publicly", isOn: $batchConsent)
+                .toggleStyle(.checkbox)
+            Text("The rights reference will be public. Don’t include private details.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Cancel") { showBatchApproval = false }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Import & Share") {
+                    if harvest.importAndShareBatch(rightsReference: batchRights, rightsConfirmed: batchConsent) {
+                        showBatchApproval = false
+                    }
+                }.buttonStyle(.borderedProminent)
+                    .disabled(!batchConsent || batchRights.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || batchRights.utf8.count > 512 || working || harvest.importerShareBatchHost == nil)
+            }
+        }.padding(24).frame(width: 510)
     }
 
     private var importedPage: some View {

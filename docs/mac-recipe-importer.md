@@ -8,7 +8,11 @@ Select the recipes to queue before choosing Start Import. The local queue persis
 and can be reordered; the current session's failed imports can be retried. Portable
 files and existing personal household sync are under Imported → Options.
 
-Imports are private by default. For a recipe you can legally share in full,
+Imports are private by default. If all recipes in the next single-site batch
+and their images are covered by the same public rights reference, choose
+Queue → Import options → Import & Share. Content with changed prior imports,
+unverified provenance, or failed parsing stays local.
+For an individual recipe you can legally share in full,
 including its image, open the imported recipe and provide a public license URL or
 other non-private rights reference. Approval persists before delivery. A changed
 recipe or image needs fresh approval. The public writer sends only the approved
