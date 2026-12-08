@@ -10,6 +10,8 @@ methods = model.split('    private func loadImporterShares()', 1)[1].split(
     '    /// Pushes every approved', 1)[0]
 value_type = model.split('    struct ImporterShare: Codable', 1)[1].split(
     '    private var importerSharesURL:', 1)[0]
+batch = model.split('    private var nextImporterBatch:', 1)[1].split(
+    '    func importURLs(skipVerify:', 1)[0]
 swift = r'''
 import CryptoKit
 import Foundation
@@ -25,7 +27,7 @@ struct RecipeDraft: Codable {
 }
 enum CooklangFederationPolicy {
     static func publicURL(_ text: String) -> URL? {
-        guard let url = URL(string: text), url.scheme == "https", url.host == "kitchen.example",
+        guard let url = URL(string: text), url.scheme == "https", url.host?.hasSuffix(".example") == true,
               url.user == nil else { return nil }
         return url
     }
@@ -49,6 +51,19 @@ enum HarvestCloudSync {
     var cloudSyncStatus: String?
     var recipes: [RecipeDraft] = []
     let importerSharesURL: URL
+    let isImporterWorkspace = true
+    var isAutopilotRunning = false
+    var importerBatchApproval: (urls: Set<String>, host: String, rights: String)?
+    var queue = [String]()
+    var importStarts = 0
+    struct Coverage {
+        func prioritized<T>(_ values: [T], evidence: (T) -> [String]) -> [T] { values }
+    }
+    let coveragePlan = Coverage()
+    let settings = (importBatchSize: 2, placeholder: false)
+    func parsedImportURLs() -> [String] { queue }
+    func importURLs(skipVerify: Bool) { precondition(skipVerify); importStarts += 1 }
+    private var nextImporterBatch:''' + batch + r'''
     init(_ url: URL, _ recipes: [RecipeDraft]) {
         importerSharesURL = url
         self.recipes = recipes
@@ -116,6 +131,20 @@ enum HarvestCloudSync {
         third.approveImporterShare(passwordLink, rightsReference: rights, rightsConfirmed: true)
         precondition(third.importerShares[passwordLink.id] == nil)
         print("7 Mac outbox cases passed: consent, fail-closed, restart, retry, changed image, receipt, private link")
+
+        third.queue = ["https://kitchen.example/one", "https://elsewhere.example/two"]
+        precondition(third.importerShareBatchHost == nil)
+        precondition(!third.importAndShareBatch(rightsReference: rights, rightsConfirmed: true))
+        third.queue = ["https://kitchen.example/one?filter=private"]
+        precondition(third.importerShareBatchHost == nil)
+        third.queue = ["https://kitchen.example/one", "https://kitchen.example/two", "https://elsewhere.example/later"]
+        precondition(third.importerShareBatchHost == "kitchen.example")
+        precondition(!third.importAndShareBatch(rightsReference: "", rightsConfirmed: true))
+        precondition(!third.importAndShareBatch(rightsReference: rights, rightsConfirmed: false))
+        precondition(third.importAndShareBatch(rightsReference: rights, rightsConfirmed: true))
+        precondition(third.importStarts == 1)
+        precondition(third.importerBatchApproval?.urls == Set(third.queue.prefix(2)))
+        print("5 batch cases passed: mixed sites, private URL, missing reference, lack of consent, exact next batch")
     }
 }
 '''
