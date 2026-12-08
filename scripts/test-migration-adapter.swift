@@ -15,7 +15,7 @@ nonisolated final class MacWorkerRedirectGuard: NSObject, URLSessionTaskDelegate
 @main struct MacMigrationAdapterChecks {
     static func main() throws {
         let raw = """
-        {"@type":"Recipe","name":"Synthetic family meal","recipeIngredient":["1 cup rice"],"recipeInstructions":["Cook the rice."],"url":"https://example.org/Recipe","author":"Fixture cook","license":"Fixture license","imageAttribution":"Fixture photographer","comment":{"text":"Private family note"}}
+        {"@type":"Recipe","name":"Synthetic family meal","recipeYield":"4 servings","prepTime":"PT10M","totalTime":"PT35M","recipeIngredient":["1 cup rice"],"recipeInstructions":["Cook the rice."],"url":"https://example.org/Recipe","author":"Fixture cook","license":"Fixture license","imageAttribution":"Fixture photographer","comment":{"text":"Private family note"}}
         """
         let json = Data(raw.utf8)
         var seed: UInt32 = 7
@@ -51,6 +51,28 @@ nonisolated final class MacWorkerRedirectGuard: NSObject, URLSessionTaskDelegate
         insecurePhotoURL.imageURL = "http://example.org/photo.png"
         let originalPhotoOnly = MacRecipeInterchangeAdapter.userRecipe(insecurePhotoURL, image: photo, catalogueSharingApproved: false)
         precondition(originalPhotoOnly.imageURL == nil && originalPhotoOnly.imageData == photo)
+        precondition(row.yield == "4 servings" && row.prepTime == "PT10M" && row.totalTime == "PT35M")
+        precondition(privateRecipe.servings == 4, "Explicit source servings must survive save conversion")
+        precondition(privateRecipe.prepTime == "PT10M" && privateRecipe.cookTime.isEmpty)
+        precondition(privateRecipe.notes.contains("Original total time: PT35M"))
+        precondition(!privateRecipe.notes.contains(MacRecipeInterchangeAdapter.servingReviewNote))
+        let storedRecipe = try JSONDecoder().decode(UserRecipe.self, from: JSONEncoder().encode(privateRecipe))
+        precondition(storedRecipe.servings == 4 && storedRecipe.cookTime.isEmpty)
+        precondition(!MacRecipeImagePolicy.isPublicImport(storedRecipe))
+        for label in ["4", "4.0", "4 servings", "  Serves 4  ", "4 people"] {
+            precondition(MacRecipeInterchangeAdapter.servingCount(from: label) == 4)
+        }
+        for label in ["", "0", "16 slices", "4–6 servings", "4-6", "4.5", "10001", "serves 4 to 6"] {
+            var uncertain = row
+            uncertain.yield = label
+            let saved = MacRecipeInterchangeAdapter.userRecipe(uncertain, image: photo, catalogueSharingApproved: false)
+            precondition(MacRecipeInterchangeAdapter.servingCount(from: label) == nil)
+            precondition(saved.notes.contains(MacRecipeInterchangeAdapter.servingReviewNote))
+            precondition(MacRecipeInterchangeAdapter.document(saved).yield == (label.isEmpty ? "1" : label))
+        }
+        var explicitCook = row
+        explicitCook.cookTime = "PT20M"
+        precondition(MacRecipeInterchangeAdapter.userRecipe(explicitCook, image: photo, catalogueSharingApproved: false).cookTime == "PT20M")
         precondition(!MacRecipeImagePolicy.isPublicImport(privateRecipe))
         let publicRecipe = MacRecipeInterchangeAdapter.userRecipe(row, image: photo, catalogueSharingApproved: true)
         precondition(publicRecipe.sourceURL == "https://example.org/Recipe" && MacRecipeImagePolicy.isPublicImport(publicRecipe))
@@ -71,6 +93,6 @@ nonisolated final class MacWorkerRedirectGuard: NSObject, URLSessionTaskDelegate
         let exported = try MacRecipeInterchange.encode([MacRecipeInterchangeAdapter.document(privateRecipe)])
         let exportedRow = try MacRecipeInterchange.decode(exported)[0]
         precondition(exportedRow.privateNotes.contains("Private family note"))
-        print("Mac migration adapter: original photos, private notes, author/license/credits, explicit publication, original hashes, edited-file duplicates and normalized-source export passed")
+        print("Mac migration adapter: original photos, private notes, servings and cook times, author/license/credits, explicit publication, original hashes, edited-file duplicates and normalized-source export passed")
     }
 }

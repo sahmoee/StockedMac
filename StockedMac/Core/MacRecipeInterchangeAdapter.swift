@@ -148,6 +148,20 @@ nonisolated enum MacRecipeInterchangeAdapter {
         return result
     }
 
+    static let servingReviewNote = "Confirm the serving count before scaling this recipe."
+
+    /// Preserve the source yield separately. Units and ranges are not serving counts.
+    static func servingCount(from yield: String) -> Int? {
+        let label = yield.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let pattern = #"^(?:serves\s+)?([0-9]+(?:\.[0-9]+)?)(?:\s+(?:servings?|people|persons?))?$"#
+        guard let match = label.range(of: pattern, options: .regularExpression) else { return nil }
+        let tokens = label[match].split(whereSeparator: \.isWhitespace)
+        let count = tokens.first == "serves" ? tokens.dropFirst().first : tokens.first
+        guard let count, let value = Double(count),
+              value >= 1, value <= 10_000, value.rounded() == value else { return nil }
+        return Int(value)
+    }
+
     static func userRecipe(_ row: MacInterchangeRecipe, image: Data, catalogueSharingApproved: Bool) -> UserRecipe {
         var recipe = UserRecipe(title: row.title)
         recipe.description = row.summary
@@ -163,17 +177,17 @@ nonisolated enum MacRecipeInterchangeAdapter {
         recipe.imageData = image
         recipe.imageValidatedAt = Date()
         recipe.prepTime = row.prepTime
-        recipe.cookTime = row.cookTime.isEmpty ? row.totalTime : row.cookTime
+        recipe.cookTime = row.cookTime
         recipe.cuisine = row.cuisines.first ?? ""
         recipe.categories = row.categories
         recipe.tags = row.tags
-        let numericYield = Double(row.yield)
-        recipe.servings = numericYield.flatMap { $0.isFinite && $0 >= 1 && $0 <= 10000 && $0.rounded() == $0 ? Int($0) : nil } ?? 1
+        let servings = servingCount(from: row.yield)
+        recipe.servings = servings ?? 1
         var notes = [("Source", row.sourceURL), ("Author", row.author), ("Recipe license", row.license),
                      ("Photo credit", row.imageCredit), ("Original yield", row.yield), ("Original prep time", row.prepTime),
                      ("Original cook time", row.cookTime), ("Original total time", row.totalTime)]
             .filter { !$0.1.isEmpty }.map { "\($0.0): \($0.1)" }
-        if numericYield == nil { notes.append("Serving count needs review before scaling this recipe.") }
+        if servings == nil { notes.append(servingReviewNote) }
         for (key, value) in row.nutrition.sorted(by: { $0.key < $1.key }) { notes.append("Source nutrition \(key): \(value)") }
         if !row.privateNotes.isEmpty { notes.append(row.privateNotes) }
         recipe.notes = notes.joined(separator: "\n")

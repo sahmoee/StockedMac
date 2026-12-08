@@ -65,6 +65,10 @@ struct MacRecipeInterchangeView: View {
                                 if let source = MacRecipeInterchange.secureURL(row.sourceURL) {
                                     Link(row.sourceName.isEmpty ? source.host ?? "Original source" : row.sourceName, destination: source)
                                 }
+                                if MacRecipeInterchangeAdapter.servingCount(from: row.yield) == nil {
+                                    Text(MacRecipeInterchangeAdapter.servingReviewNote)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                                 ForEach(problems(row) + row.warnings, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
                                 DisclosureGroup("Preview ingredients, steps and credits") {
                                     VStack(alignment: .leading, spacing: 8) {
