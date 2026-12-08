@@ -8,6 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 model = (ROOT / 'StockedMac/Harvest/HarvestModel.swift').read_text()
 methods = model.split('    private func loadImporterShares()', 1)[1].split(
     '    /// Pushes every approved', 1)[0]
+photo_policy = (ROOT / 'StockedMac/Core/MacRecipeImagePolicy.swift').read_text().split(
+    'nonisolated enum MacRecipeImagePolicy {', 1)[1].split('    static func isPublicImport(', 1)[0]
 value_type = model.split('    struct ImporterShare: Codable', 1)[1].split(
     '    private var importerSharesURL:', 1)[0]
 batch = model.split('    private func nextImporterSiteBatch()', 1)[1].split(
@@ -34,6 +36,8 @@ enum CooklangFederationPolicy {
 }
 enum Hashing {
     static func sha256(_ value: String) -> String { SHA256.hash(data: Data(value.utf8)).description }
+}
+enum MacRecipeImagePolicy {''' + photo_policy + r'''
 }
 enum MacServiceError: Error {
     case invalidRequest(String)
@@ -159,15 +163,19 @@ enum HarvestCloudSync {
         let withoutPhoto = RecipeDraft(id: UUID(), title: "Text only", source: recipe.source, image: nil)
         let badPhoto = RecipeDraft(id: UUID(), title: "Unsafe image", source: recipe.source,
             image: .init(originalURL: "file:///pictures", localPath: image.path))
-        let textOnly = Harness(root.appendingPathComponent("text-only-fixture.json"), [withoutPhoto, badPhoto])
+        let marketingCard = RecipeDraft(id: UUID(), title: "Not a dish photo", source: recipe.source,
+            image: .init(originalURL: "https://kitchen.example/default-og.jpg", localPath: image.path))
+        let textOnly = Harness(root.appendingPathComponent("text-only-fixture.json"), [withoutPhoto, badPhoto, marketingCard])
         textOnly.approveImporterShare(withoutPhoto, rightsReference: rights, rightsConfirmed: true)
         textOnly.approveImporterShare(badPhoto, rightsReference: rights, rightsConfirmed: true)
+        textOnly.approveImporterShare(marketingCard, rightsReference: rights, rightsConfirmed: true)
+        precondition(textOnly.importerShares[marketingCard.id] == nil)
         precondition(textOnly.importerShares[withoutPhoto.id] == nil)
         precondition(textOnly.importerShares[badPhoto.id] == nil)
         textOnly.importerPublisher = { _, _ in preconditionFailure("Photo gate was bypassed") }
         textOnly.retryImporterShares()
         await textOnly.waitForRetry()
-        print("2 photo cases passed: missing and unsafe photos cannot be published")
+        print("3 photo cases passed: missing, unsafe and placeholder images cannot be published")
     }
 }
 '''

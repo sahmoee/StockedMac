@@ -3244,6 +3244,7 @@ final class HarvestModel {
         }
         guard let image = draft.image, image.hasLocalFile,
               importerPublicShareURL(image.originalURL) != nil,
+              MacRecipeImagePolicy.isLikelyRecipeImageURL(image.originalURL, sourceURL: draft.source.url),
               let file = image.localPath else {
             throw MacServiceError.invalidRequest("A licensed, publicly available recipe photo is required to share.")
         }

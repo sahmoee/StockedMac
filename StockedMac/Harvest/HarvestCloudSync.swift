@@ -79,6 +79,7 @@ enum HarvestCloudSync {
         recipe.removeValue(forKey: "image")
         guard let image = recipe["imageURL"] as? String,
               let url = CooklangFederationPolicy.publicURL(image),
+              MacRecipeImagePolicy.isLikelyRecipeImageURL(image, sourceURL: recipe["sourceURL"] as? String),
               url.query == nil, url.fragment == nil else {
             throw MacServiceError.invalidRequest("A public recipe photo is required.")
         }
