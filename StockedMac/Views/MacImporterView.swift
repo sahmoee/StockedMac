@@ -418,7 +418,7 @@ struct MacImporterView: View {
             TextField("Public license URL or rights reference", text: $batchRights)
             Toggle("I can share each recipe and host a public copy of its photo", isOn: $batchConsent).toggleStyle(.checkbox)
             Text("Recipes without a verified publication-ready photo stay in Queue.").font(.caption).foregroundStyle(.secondary)
-            Text("The rights reference will be public. Don’t include private details.")
+            Text("The publisher is credited. Your rights reference stays with the catalogue operator.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Cancel") { showBatchApproval = false }.keyboardShortcut(.cancelAction)
