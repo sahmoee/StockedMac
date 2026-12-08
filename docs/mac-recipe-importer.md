@@ -7,9 +7,9 @@ cache. Opening a saved report is offline; scanning never queues or imports it.
 
 Select recipes to queue, then use Import & Share. A mixed-site queue advances
 one source at a time. Confirm a public license or rights reference for the
-selected source batch. Recipe text and photos are separate: explicitly confirm
-photo permission to include them. Missing or unsafe photos are omitted so
-approved text can proceed. No general private-import button is offered on Mac.
+selected source batch, covering each recipe and its photo. An eligible, valid
+public photo is mandatory. Missing, unsafe or unlicensed photos leave recipes in
+Queue for review. No general private-import button is offered on Mac.
 The queue is durable and can be reordered. Failed, ineligible or updated recipes
 remain in Queue with reasons. Newly published recipes appear in Imported after
 a confirmed write. Existing recipes are preserved without migration or automatic
@@ -18,7 +18,7 @@ publication; export and existing household sync are under Imported → Options.
 The system saves approval before delivery. Changed text or a changed included
 photo requires fresh approval. Cancel a pending share in Queue if permission
 changes. The public writer sends only the approved recipe plus public
-attribution, license, and an approved remote image URL if available. Neither
+attribution, license, and an approved remote image URL. Neither
 local source files nor local image bytes are sent.
 
 Delivery uses the existing HTTPS Worker base with the additive

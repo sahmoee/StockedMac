@@ -150,7 +150,7 @@ final class HarvestModel {
     var cloudSyncStatus: String?
     private(set) var importerShares: [UUID: ImporterShare] = [:]
     private var importerSharesLoaded = false
-    typealias ImporterPublisher = @MainActor (RecipeDraft, String, Bool) async throws -> Void
+    typealias ImporterPublisher = @MainActor (RecipeDraft, String) async throws -> Void
     @ObservationIgnored private var importerPublisher: ImporterPublisher?
 
     struct ImporterShare: Codable {
@@ -158,7 +158,6 @@ final class HarvestModel {
         let rightsReference: String
         var sharedAt: Date?
         var reviewReason: String?
-        var includeImage: Bool?
     }
 
     private var importerSharesURL: URL {
@@ -198,7 +197,7 @@ final class HarvestModel {
     @ObservationIgnored private var rotationAddsToQueue = true
     @ObservationIgnored private var rotationRefreshesCache = false
     @ObservationIgnored private var isImporterWorkspace = false
-    @ObservationIgnored private var importerBatchApproval: (urls: Set<String>, host: String, rights: String, includeImages: Bool)?
+    @ObservationIgnored private var importerBatchApproval: (urls: Set<String>, host: String, rights: String)?
     /// Build 101: set when the user presses Stop during autopilot, so the rotation and
     /// mined-import continuation halt instead of rolling on to the next source.
     @ObservationIgnored private var autopilotStopRequested = false
@@ -625,7 +624,7 @@ final class HarvestModel {
 
     var importerShareBatchHost: String? { nextImporterSiteBatch()?.host }
 
-    func importAndShareBatch(rightsReference: String, rightsConfirmed: Bool, includeImages: Bool = false) -> Bool {
+    func importAndShareBatch(rightsReference: String, rightsConfirmed: Bool) -> Bool {
         let rights = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isImporterWorkspace, !isAutopilotRunning, rightsConfirmed,
               !rights.isEmpty, rights.utf8.count <= 512, !rights.contains(where: \.isNewline),
@@ -638,7 +637,7 @@ final class HarvestModel {
             return false
         }
         let selected = Set(batch.urls)
-        importerBatchApproval = (selected, batch.host, rights, includeImages)
+        importerBatchApproval = (selected, batch.host, rights)
         importText = parsedImportURLs().filter { !selected.contains($0) }.joined(separator: "\n")
         persistImportQueue()
         beginImport(batch.urls)
@@ -865,6 +864,8 @@ final class HarvestModel {
         var importSettings = settings
         if isImporterWorkspace {
             importSettings.useWorkerFallback = false
+            // Keep a complete parsed draft when the photo is missing, for the
+            // review queue. The separate mandatory sharing gate requires it.
             importSettings.requireImageForImport = false
         }
         let activeSettings = importSettings
@@ -1064,7 +1065,7 @@ final class HarvestModel {
                    CooklangFederationPolicy.publicURL(draft.source.url)?.host?.lowercased() == approval.host,
                    draft.source.canonicalURL.map({ CooklangFederationPolicy.publicURL($0)?.host?.lowercased() == approval.host }) != false {
                     do {
-                        try saveImporterApproval(draft, rightsReference: approval.rights, includeImage: approval.includeImages)
+                        try saveImporterApproval(draft, rightsReference: approval.rights)
                         message = "Ready to share: \(draft.title)"
                     } catch {
                         saveImporterReview(draft.id, reason: error.localizedDescription)
@@ -3233,7 +3234,7 @@ final class HarvestModel {
         return url
     }
 
-    private func importerApproval(_ draft: RecipeDraft, rightsReference: String, includeImage: Bool) throws -> String {
+    private func importerApproval(_ draft: RecipeDraft, rightsReference: String) throws -> String {
         guard !rightsReference.isEmpty, rightsReference.utf8.count <= 512,
               !rightsReference.contains(where: \.isNewline),
               importerPublicShareURL(draft.source.url) != nil,
@@ -3241,34 +3242,25 @@ final class HarvestModel {
               draft.exportProblems.isEmpty else {
             throw MacServiceError.invalidRequest("Approval requires a public license or rights reference, a complete recipe, and a public HTTPS recipe link without tracking or sign-in details.")
         }
-        var item = draft
-        var imageHash = ""
-        if includeImage {
-            guard let image = draft.image, image.hasLocalFile,
-                  importerPublicShareURL(image.originalURL) != nil, let file = image.localPath else {
-                throw MacServiceError.invalidRequest("Review the recipe again: the approved image is unavailable.")
-            }
-            let data = try Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe)
-            imageHash = Hashing.sha256(data.base64EncodedString())
-        } else {
-            item.image = nil
+        guard let image = draft.image, image.hasLocalFile,
+              importerPublicShareURL(image.originalURL) != nil,
+              let file = image.localPath else {
+            throw MacServiceError.invalidRequest("A licensed, publicly available recipe photo is required to share.")
         }
+        let data = try Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        let recipe = try encoder.encode(item)
-        return Hashing.sha256(recipe.base64EncodedString() + "." + imageHash + "." + rightsReference)
+        let recipe = try encoder.encode(draft)
+        return Hashing.sha256(recipe.base64EncodedString() + "." + Hashing.sha256(data.base64EncodedString()) + "." + rightsReference)
     }
 
-    private func saveImporterApproval(_ draft: RecipeDraft, rightsReference: String, includeImage: Bool) throws {
+    private func saveImporterApproval(_ draft: RecipeDraft, rightsReference: String) throws {
         try loadImporterShares()
         let reference = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
-        // An unsuitable image must not block text that has its own permission.
-        let imageApproval = includeImage ? (try? importerApproval(draft, rightsReference: reference, includeImage: true)) : nil
-        let withImage = imageApproval != nil
-        let approval = try imageApproval ?? importerApproval(draft, rightsReference: reference, includeImage: false)
+        let approval = try importerApproval(draft, rightsReference: reference)
         guard importerShares[draft.id]?.approval != approval else { return }
         var records = importerShares
-        records[draft.id] = ImporterShare(approval: approval, rightsReference: reference, includeImage: withImage)
+        records[draft.id] = ImporterShare(approval: approval, rightsReference: reference)
         try saveImporterShares(records)
     }
 
@@ -3284,10 +3276,10 @@ final class HarvestModel {
         }
     }
 
-    func approveImporterShare(_ draft: RecipeDraft, rightsReference: String, rightsConfirmed: Bool, includeImage: Bool = false) {
+    func approveImporterShare(_ draft: RecipeDraft, rightsReference: String, rightsConfirmed: Bool) {
         guard rightsConfirmed, !isCloudSyncing else { return }
         do {
-            try saveImporterApproval(draft, rightsReference: rightsReference, includeImage: includeImage)
+            try saveImporterApproval(draft, rightsReference: rightsReference)
             cloudSyncStatus = importerShares[draft.id]?.sharedAt == nil ? "Approval saved. Recipe is queued for the shared catalogue." : "This recipe is already shared."
             retryImporterShares()
         } catch {
@@ -3317,12 +3309,12 @@ final class HarvestModel {
             var shared = 0
             for (id, approval) in pending.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
                 guard let draft = recipes.first(where: { $0.id == id }),
-                      (try? importerApproval(draft, rightsReference: approval.rightsReference, includeImage: approval.includeImage == true)) == approval.approval else {
+                      (try? importerApproval(draft, rightsReference: approval.rightsReference)) == approval.approval else {
                     saveImporterReview(id, reason: "The recipe or its image changed. Confirm permission again.")
                     continue
                 }
                 do {
-                    try await importerPublisher(draft, approval.rightsReference, approval.includeImage == true)
+                    try await importerPublisher(draft, approval.rightsReference)
                     var records = importerShares
                     records[id]?.sharedAt = Date()
                     try saveImporterShares(records)

@@ -37,8 +37,6 @@ struct MacImporterView: View {
     @State private var showBatchApproval = false
     @State private var batchRights = ""
     @State private var batchConsent = false
-    @State private var batchImageConsent = false
-    @State private var imageConsent = false
 
     private var ids: [String] { savedIDs.split(separator: "\n").map(String.init) }
     private var sites: [SourceProfile] {
@@ -335,7 +333,6 @@ struct MacImporterView: View {
                 Button("Import & Share…", systemImage: "arrow.down.circle") {
                     batchRights = ""
                     batchConsent = false
-                    batchImageConsent = false
                     showBatchApproval = true
                 }
                 .buttonStyle(.borderedProminent)
@@ -419,15 +416,15 @@ struct MacImporterView: View {
             Text("Share eligible recipes from \(harvest.importerShareBatchHost ?? "this site") as they import. Updated or unverified recipes need review first.")
                 .foregroundStyle(.secondary)
             TextField("Public license URL or rights reference", text: $batchRights)
-            Toggle("I have permission to share each recipe publicly", isOn: $batchConsent).toggleStyle(.checkbox)
-            Toggle("Also share images I have permission to publish", isOn: $batchImageConsent).toggleStyle(.checkbox)
+            Toggle("I have permission to share each recipe and its photo publicly", isOn: $batchConsent).toggleStyle(.checkbox)
+            Text("Recipes without a verified publication-ready photo stay in Queue.").font(.caption).foregroundStyle(.secondary)
             Text("The rights reference will be public. Don’t include private details.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Cancel") { showBatchApproval = false }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Import & Share") {
-                    if harvest.importAndShareBatch(rightsReference: batchRights, rightsConfirmed: batchConsent, includeImages: batchImageConsent) {
+                    if harvest.importAndShareBatch(rightsReference: batchRights, rightsConfirmed: batchConsent) {
                         showBatchApproval = false
                     }
                 }.buttonStyle(.borderedProminent)
@@ -450,7 +447,6 @@ struct MacImporterView: View {
 
     private func openRecipe(_ recipe: RecipeDraft) {
         sharePermissionConfirmed = false
-        imageConsent = false
         rightsReference = harvest.importerShares[recipe.id]?.rightsReference ?? ""
         detail = recipe
     }
@@ -509,13 +505,10 @@ struct MacImporterView: View {
                 }
                 if harvest.importerShares[recipe.id]?.sharedAt == nil {
                     TextField("Public license URL or rights reference", text: $rightsReference)
-                    Toggle("I have permission to share this recipe publicly", isOn: $sharePermissionConfirmed)
+                    Toggle("I have permission to share this recipe and its photo publicly", isOn: $sharePermissionConfirmed)
                         .toggleStyle(.checkbox)
-                    if recipe.image != nil {
-                        Toggle("Also share the image I have permission to publish", isOn: $imageConsent).toggleStyle(.checkbox)
-                    }
                     Button("Approve for Shared Catalogue") {
-                        harvest.approveImporterShare(recipe, rightsReference: rightsReference, rightsConfirmed: sharePermissionConfirmed, includeImage: imageConsent)
+                        harvest.approveImporterShare(recipe, rightsReference: rightsReference, rightsConfirmed: sharePermissionConfirmed)
                     }.disabled(!sharePermissionConfirmed || rightsReference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !recipe.exportProblems.isEmpty || harvest.isCloudSyncing)
                     Text("The license or rights reference will be public. Don’t include private details. Recipes that still need approval stay in Queue.").font(.caption).foregroundStyle(.secondary)
                 }
