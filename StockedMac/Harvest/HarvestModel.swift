@@ -294,9 +294,9 @@ final class HarvestModel {
 
     // MARK: - Lifecycle
 
-    init() {
+    init(pathsOverride: AppPaths? = nil) {
         // A storage problem must degrade to a warning, never a launch crash.
-        let resolved = AppPaths.liveOrTemporary()
+        let resolved = pathsOverride.map { (paths: $0, warning: nil as String?) } ?? AppPaths.liveOrTemporary()
         paths = resolved.paths
         storageWarning = resolved.warning
 
