@@ -62,6 +62,9 @@ nonisolated enum MacRecipeImagePolicy {
         guard data.count <= 12_000_000, isUsable(data),
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return false }
+        // ImageIO can salvage some truncated JPEGs and still report complete.
+        if (CGImageSourceGetType(source) as String?) == "public.jpeg",
+           !data.suffix(2).elementsEqual([0xFF, 0xD9]) { return false }
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
