@@ -6,9 +6,9 @@
 // stay in step over the same Worker endpoints.
 //
 // Scenes:
-//   • the main window   — the kitchen, in a source-list layout
-//   • Settings          — the standard ⌘, panel, because Mac users look there
-//   • a menu bar item   — what's expiring, without bringing the window forward
+//   • the main window   — recipe sites, queue, and imported recipes
+//   • Settings          — the standard ⌘, panel
+//   • detached recipe and quick-capture windows used by existing Mac integrations
 //
 // Deployment target is macOS 14. That is deliberate: nothing here needs an API newer
 // than Sonoma, so the app runs on the Macs people actually have rather than only the
@@ -22,12 +22,10 @@ struct StockedMacApp: App {
 
     @State private var store = MacKitchenStore()
     @State private var sync  = MacHouseholdSync()
-    /// Owned here, not in the window, so the menu bar commands and the sidebar share one
-    /// selection. ⌘3 has to move the same highlight the user can see.
+    /// Legacy navigation state is kept for existing auxiliary windows.
     @State private var navigation = MacNavigation()
     @State private var auth = MacAppleAuth()
-    /// The recipe Harvester (formerly the separate Stocked Companion app). Owned here so
-    /// the menu bar commands, the sidebar badge and the Harvester screen share one model.
+    /// The importer and auxiliary windows use the same existing Harvester store.
     @State private var harvest = HarvestModel()
     @State private var catalog = CatalogModel()
     @State private var desktop = MacDesktopExperience()
@@ -45,13 +43,7 @@ struct StockedMacApp: App {
     var body: some Scene {
 
         WindowGroup {
-            Group {
-                if auth.isSignedIn {
-                    MacRootView()
-                } else {
-                    MacWelcomeView()
-                }
-            }
+            MacImporterView()
                 .studioAgeGate()
                 .environment(store)
                 .environment(sync)
@@ -68,10 +60,6 @@ struct StockedMacApp: App {
                 // A gentle fade rather than a hard swap, so signing in doesn't feel like
                 // the window was replaced underneath you.
                 .animation(.easeInOut(duration: 0.22), value: auth.isSignedIn)
-                .onReceive(NotificationCenter.default.publisher(for: .macInventoryNeedsCatalogEnrichment)) { note in
-                    guard let id = note.object as? UUID else { return }
-                    Task { await catalog.enrichInventoryItem(id: id, store: store) }
-                }
                 .task {
                     // `.task` on the root view can run again if the window is recreated,
                     // so this is guarded — loading twice would be harmless but pulling
@@ -92,13 +80,10 @@ struct StockedMacApp: App {
                     sync.syncPlan = false
                     sync.syncRecipes = true
                     sync.persistPreferences()
-                    // The Harvester needs to know where the kitchen is, or an approved
-                    // recipe stays in the Harvester's own library until somebody presses
-                    // "Add to Stocked". Handing it the store here is what makes a
-                    // harvested recipe appear on the phone by itself.
+                    // Keep the existing kitchen bridge for auxiliary import flows.
+                    // Public sharing uses its own explicit rights-attested queue.
                     harvest.kitchen = store
-                    harvest.start()
-                    catalog.startServerInboxConsumer()
+                    harvest.start(importerWorkspace: true)
                     // The session is only needed by the AI routes, and getting it wrong
                     // must never block the kitchen from opening — so it is fired off
                     // rather than awaited in line with the pull.
@@ -116,43 +101,14 @@ struct StockedMacApp: App {
                         // lives in the corner of the screen all day.
                         sync.startAutoSync(store: store)
                     }
-                    // Build 89 — clear out the retired recipe sources (the bundled Kaggle
-                    // dataset and the "Sowens" curated feed). Deliberately AFTER the
-                    // launch pull rather than before it: a joined Mac pulls the phone's
-                    // whole library on launch, and sweeping first would just tidy up
-                    // immediately ahead of the arrival of the very rows being swept.
-                    // Outside the `isJoined` branch so an unjoined Mac still gets swept.
-                    MacRecipePurge.run(store: store)
-                    // Backfill the full Recipes-sidebar library after pull/purge. Previous
-                    // builds only published newly approved Harvester drafts, and the Worker
-                    // also capped its index at 500, so an 882-recipe kitchen could never be
-                    // fully available to iPhone/iPad. Upserts are idempotent by recipe UUID.
-                    // Let the window become interactive before starting maintenance.
-                    // These jobs used to stack during launch and briefly pushed the app
-                    // above a gigabyte while full catalog snapshots were also encoding.
-                    Task {
-                        // Keep maintenance well clear of window restoration, Harvester
-                        // startup, and the first progressive public-catalogue pass.
-                        try? await Task.sleep(for: .seconds(45))
-                        await store.backfillMissingRecipeCuisines()
-                        harvest.syncKitchenToCloud(store.recipes, force: false)
-                        if catalog.isBulkImportEnabled {
-                            // The continuous importer already enriches as it walks sources;
-                            // do only a small rotating retroactive pass alongside it.
-                            await catalog.enrichAllExisting(batchSize: 3)
-                        } else {
-                            await catalog.enrichAllExisting(batchSize: 8)
-                        }
-                        await catalog.enrichInventoryBatch(store: store, limit: 5)
-                        catalog.resumeBulkImportIfEnabled()
-                    }
+
                 }
         }
         .defaultSize(width: 1140, height: 760)
         // The sidebar plus a detail pane needs a floor; below it the layout stops being
         // useful rather than merely tight.
         .windowResizability(.contentMinSize)
-        .commands { MacCommands(store: store, sync: sync, navigation: navigation, harvest: harvest, desktop: desktop) }
+
 
         WindowGroup("Recipe", id: "recipe", for: UUID.self) { $recipeID in
             if let recipeID {
@@ -181,16 +137,6 @@ struct StockedMacApp: App {
                 .frame(minWidth: 560, idealWidth: 680, minHeight: 520, idealHeight: 620)
         }
 
-        MenuBarExtra("Stocked", systemImage: "refrigerator.fill") {
-            MacMenuBarView()
-                .environment(store)
-                .environment(sync)
-                .environment(harvest)
-                .environment(desktop)
-                .macThemedSurface()
-                .frame(width: 330)
-        }
-        .menuBarExtraStyle(.window)
 
     }
 }

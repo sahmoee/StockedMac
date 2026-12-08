@@ -1,0 +1,546 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Local operator workflow over the existing Harvester and Stocked stores.
+struct MacImporterView: View {
+    private enum Step: String, CaseIterable, Identifiable {
+        case sites = "Sites", queue = "Queue", imported = "Imported"
+        var id: Self { self }
+        var icon: String {
+            switch self {
+            case .sites: "globe"
+            case .queue: "tray.and.arrow.down"
+            case .imported: "checkmark.circle"
+            }
+        }
+    }
+
+    @Environment(HarvestModel.self) private var harvest
+    @AppStorage("stocked.importer.siteIDs") private var savedIDs = ""
+    @State private var step: Step = .sites
+    @State private var siteID: String?
+    @State private var categoryID: String?
+    @State private var picked = Set<String>()
+    @State private var filter = ""
+    @State private var siteDraft = ""
+    @State private var linkDraft = ""
+    @State private var showSiteSheet = false
+    @State private var showPortable = false
+    @State private var showHousehold = false
+    @State private var openSiteFile = false
+    @State private var savingSites = false
+    @State private var siteMessage = ""
+    @State private var report: DiscoveryReport?
+    @State private var detail: RecipeDraft?
+    @State private var sharePermissionConfirmed = false
+    @State private var rightsReference = ""
+
+    private var ids: [String] { savedIDs.split(separator: "\n").map(String.init) }
+    private var sites: [SourceProfile] {
+        let sources = Dictionary(harvest.sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { sources[$0] }
+    }
+    private var chosenSite: SourceProfile? { sites.first { $0.id == siteID } }
+    private var categories: [SourceCategory] {
+        guard let siteID else { return [] }
+        return harvest.browseCategories(for: [siteID])
+    }
+    private var chosenCategory: SourceCategory? { categories.first { $0.id == categoryID } }
+    private var queued: Set<String> { Set(harvest.queuedURLs) }
+    private var scanBusy: Bool { harvest.isDiscovering || harvest.isAutopilotRunning && !harvest.isImporting && !harvest.isBulkVerifying }
+    private var working: Bool { harvest.isAutopilotRunning || harvest.isBulkVerifying || harvest.isImporting }
+    private var matchedLinks: [DiscoveredLink] {
+        let raw = report?.confirmed ?? []
+        let links: [DiscoveredLink]
+        if let category = chosenCategory {
+            let byURL = Dictionary(raw.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+            links = harvest.cachedRecipes(for: category).map { byURL[$0] ?? DiscoveredLink(url: $0, title: nil, imageURL: nil) }
+        } else {
+            links = raw
+        }
+        var seen = Set<String>()
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        return links.filter {
+            seen.insert($0.url).inserted &&
+            (query.isEmpty || name($0).localizedCaseInsensitiveContains(query) || $0.url.localizedCaseInsensitiveContains(query))
+        }.sorted { name($0).localizedStandardCompare(name($1)) == .orderedAscending }
+    }
+
+    var body: some View {
+        NavigationSplitView {
+            List {
+                Section("Recipe Importer") {
+                    ForEach(Step.allCases) { item in
+                        Button {
+                            step = item
+                        } label: {
+                            HStack {
+                                Label(item.rawValue, systemImage: item.icon)
+                                Spacer()
+                                Text("\(count(item))").monospacedDigit().foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(step == item ? .isSelected : [])
+                        .listRowBackground(step == item ? Color.accentColor.opacity(0.13) : Color.clear)
+                    }
+                }
+                if step == .sites, !sites.isEmpty {
+                    Section("Your Sites") {
+                        ForEach(sites) { site in
+                            Button {
+                                selectSite(site.id)
+                            } label: {
+                                HStack {
+                                    Label(site.name, systemImage: "globe")
+                                    Spacer()
+                                    if let saved = harvest.cacheSummary(for: site.id) {
+                                        Text("\(saved.resultCount)").monospacedDigit().foregroundStyle(.secondary)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(site.id == siteID ? .isSelected : [])
+                            .listRowBackground(site.id == siteID ? Color.accentColor.opacity(0.08) : Color.clear)
+                            .contextMenu {
+                                Button("Remove from My Sites") { removeSite(site.id) }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 300)
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    showSiteSheet = true
+                } label: {
+                    Label("Add Recipe Sites", systemImage: "plus")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+                .buttonStyle(.borderless)
+                .keyboardShortcut("n", modifiers: .command)
+                .accessibilityIdentifier("importer-add-sites")
+            }
+        } detail: {
+            VStack(alignment: .leading, spacing: 0) {
+                header
+                Divider()
+                switch step {
+                case .sites: sitePage
+                case .queue: queuePage
+                case .imported: importedPage
+                }
+                Divider()
+                statusFooter
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .macDesignVariantCanvas()
+        }
+        .navigationSplitViewStyle(.prominentDetail)
+        .navigationTitle("Stocked Recipe Importer")
+        .task(id: sites.map(\.id)) { selectAvailableSite() }
+        .onChange(of: harvest.discoveryReport?.finishedAt) { _, _ in
+            if let latest = harvest.discoveryReport, latest.sourceID == siteID {
+                report = harvest.cachedReport(for: latest.sourceID) ?? latest
+            }
+        }
+        .onChange(of: harvest.isDiscovering) { _, busy in if !busy { reloadReport() } }
+        .sheet(isPresented: $showSiteSheet) {
+            sitesSheet.fileImporter(isPresented: $openSiteFile, allowedContentTypes: [.plainText, .commaSeparatedText], allowsMultipleSelection: false, onCompletion: readList)
+        }
+        .sheet(isPresented: $showPortable) { MacRecipeInterchangeView().macThemedSurface() }
+        .sheet(item: $detail) { recipeDetails($0) }
+        .sheet(isPresented: $showHousehold) {
+            VStack(alignment: .trailing, spacing: 0) {
+                Button("Done") { showHousehold = false }.keyboardShortcut(.cancelAction).padding()
+                MacHouseholdView()
+            }.frame(minWidth: 630, minHeight: 510).macThemedSurface()
+        }
+        .macThemedSurface()
+    }
+
+    private func readList(_ result: Result<[URL], Error>) {
+        do {
+            guard let url = try result.get().first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            let data = try file.read(upToCount: 256_001) ?? Data()
+            guard data.count <= 256_000, let contents = String(data: data, encoding: .utf8) else {
+                siteMessage = "Choose a UTF‑8 list under 256 KB."
+                return
+            }
+            siteDraft = contents
+            siteMessage = "Review the list, then choose Add Sites."
+        } catch {
+            siteMessage = "Couldn’t open the list: \(error.localizedDescription)"
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 18) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(step.rawValue).font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Text(subtitle).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if step == .sites, !sites.isEmpty {
+                Button("Scan All Sites", systemImage: "arrow.clockwise") { scan(sites.map(\.id), refresh: false) }
+                    .disabled(working)
+                Button("Add Sites", systemImage: "plus") { showSiteSheet = true }
+                    .buttonStyle(.borderedProminent)
+            }
+            if step == .imported {
+                Menu("Options", systemImage: "ellipsis.circle") {
+                    Button("Import / Export Files", systemImage: "doc.badge.arrow.up") { showPortable = true }
+                    Button("Household Sync", systemImage: "person.2") { showHousehold = true }
+                }
+            }
+        }
+        .padding(24)
+    }
+
+    private var subtitle: String {
+        switch step {
+        case .sites: "Scan recipe websites, then choose what to queue."
+        case .queue: "Import in batches. Your waiting links stay here when you close the app."
+        case .imported: "Review what was saved. Nothing new is published without approval."
+        }
+    }
+
+    @ViewBuilder private var sitePage: some View {
+        if let site = chosenSite {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(site.name).font(.title2.weight(.semibold))
+                        Text(site.baseURL).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    if scanBusy {
+                        Button("Stop Scan", role: .cancel) {
+                            harvest.cancelAutoRotate()
+                            harvest.cancelDiscovery()
+                        }
+                    }
+                    Button(report == nil ? "Scan Site" : "Refresh Site", systemImage: "arrow.clockwise") {
+                        scan([site.id], refresh: true)
+                    }.buttonStyle(.borderedProminent)
+                     .disabled(working || !site.enabled || !site.discoveryMode.supportsDiscovery)
+                    .accessibilityIdentifier("importer-scan")
+                }
+                if scanBusy {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("\(harvest.discoveryProgress.phase) · \(harvest.discoveryProgress.pagesFetched) pages checked")
+                    }.font(.callout)
+                }
+                if let report {
+                    Text("Saved \(report.finishedAt.formatted(date: .abbreviated, time: .shortened)) · \(report.confirmed.count) verified recipes")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let issue = harvest.discoveryFailure {
+                    Label(issue, systemImage: "exclamationmark.circle").font(.callout)
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Picker("Category", selection: $categoryID) {
+                        Text("All Recipes").tag(String?.none)
+                        ForEach(categories) { category in
+                            Text("\(category.name) (\(category.recipeCount))").tag(Optional(category.id))
+                        }
+                    }.disabled(categories.isEmpty)
+                    Spacer()
+                    TextField("Filter recipes", text: $filter).textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 250)
+                }
+                .onChange(of: categoryID) { _, _ in picked.removeAll() }
+                recipeResults
+            }
+            .padding(24)
+        } else {
+            ContentUnavailableView {
+                Label("Add Your Recipe Sites", systemImage: "globe")
+            } description: {
+                Text("Paste a list or open a text file with one website per line.")
+            } actions: {
+                Button("Add Recipe Sites") { showSiteSheet = true }.buttonStyle(.borderedProminent)
+            }
+            .accessibilityIdentifier("importer-sites-empty")
+        }
+    }
+
+    @ViewBuilder private var recipeResults: some View {
+        let links = matchedLinks
+        if links.isEmpty {
+            ContentUnavailableView(
+                filter.isEmpty ? (report == nil ? "No Scan Yet" : "No Recipes in This View") : "No Matching Recipes",
+                systemImage: "magnifyingglass",
+                description: Text(report == nil ? "Scan this site to find recipe pages and categories." : "Try a different category or clear the filter.")
+            )
+        } else {
+            List(links, id: \.url) { link in
+                let alreadyQueued = queued.contains(link.url)
+                Toggle(isOn: Binding(get: { picked.contains(link.url) || alreadyQueued }, set: { value in
+                    if value { picked.insert(link.url) } else { picked.remove(link.url) }
+                })) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(name(link)).fontWeight(.medium)
+                        Text(URL(string: link.url)?.host() ?? link.url)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.checkbox)
+                .disabled(alreadyQueued)
+                .accessibilityHint(alreadyQueued ? "Already in the import queue" : "Select this recipe for the queue")
+                .padding(.vertical, 3)
+            }.listStyle(.inset)
+             .accessibilityIdentifier("importer-found-recipes")
+            HStack {
+                Button("Select Visible") { picked.formUnion(links.lazy.map(\.url).filter { !queued.contains($0) }) }
+                Button("Clear Selection") { picked.removeAll() }.disabled(picked.isEmpty)
+                Spacer()
+                Button("Queue \(picked.count) Selected", systemImage: "plus.circle") {
+                    harvest.appendImportURLs(links.map(\.url).filter { picked.contains($0) } + picked.subtracting(links.map(\.url)).sorted())
+                    picked.removeAll()
+                }.buttonStyle(.borderedProminent).disabled(picked.isEmpty)
+            }
+        }
+    }
+
+    private var queuePage: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                TextField("Paste a recipe URL", text: $linkDraft).textFieldStyle(.roundedBorder)
+                    .onSubmit(addDirectLinks)
+                Button("Add to Queue") { addDirectLinks() }.disabled(linkDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer(minLength: 8)
+                if harvest.isImporting || harvest.isBulkVerifying {
+                    Button("Stop", role: .cancel) {
+                        if harvest.isImporting { harvest.cancelImport() } else { harvest.cancelBulkVerify() }
+                    }
+                    Button(harvest.isPaused ? "Resume" : "Pause") { harvest.togglePause() }
+                }
+                Button("Import Next Batch", systemImage: "arrow.down.circle") { harvest.importURLs() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(harvest.queuedURLs.isEmpty || working)
+            }
+            if harvest.isImporting || harvest.isBulkVerifying {
+                let progress = harvest.isImporting ? harvest.importProgress : harvest.bulkVerifyProgress
+                ProgressView(value: Double(progress.completed), total: Double(max(1, progress.total))) {
+                    Text("\(progress.completed) of \(progress.total) checked · \(progress.succeeded) succeeded")
+                }
+            }
+            if harvest.queuedURLs.isEmpty && harvest.lastFailures.isEmpty {
+                ContentUnavailableView("Your Queue Is Empty", systemImage: "tray", description: Text("Select recipes from Sites or paste a recipe URL here."))
+                    .accessibilityIdentifier("importer-queue-empty")
+            } else {
+                List {
+                    if !harvest.queuedURLs.isEmpty {
+                        Section("\(harvest.queuedURLs.count) Waiting") {
+                            ForEach(harvest.queuedURLs, id: \.self) { url in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(name(DiscoveredLink(url: url, title: nil, imageURL: nil)))
+                                        Text(url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Button("Move to Front", systemImage: "arrow.up.to.line") { harvest.prioritizeQueuedURL(url) }
+                                        .labelStyle(.iconOnly).help("Move to front")
+                                    Button("Remove Recipe", systemImage: "minus.circle") { harvest.removeQueuedURL(url) }
+                                        .labelStyle(.iconOnly).help("Remove from queue")
+                                }.padding(.vertical, 3)
+                            }
+                        }
+                    }
+                    if !harvest.lastFailures.isEmpty {
+                        Section("Needs a Retry") {
+                            ForEach(harvest.lastFailures) { failure in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(failure.url).lineLimit(1)
+                                        Text(failure.reason).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Retry") { harvest.retryFailure(failure) }.disabled(working)
+                                }
+                            }
+                        }
+                    }
+                }.listStyle(.inset)
+            }
+            if harvest.canUndoQueueChange {
+                Button("Undo Queue Change") { harvest.undoQueueChange() }
+            }
+        }.padding(24)
+    }
+
+    private var importedPage: some View {
+        Group {
+            if harvest.recipes.isEmpty {
+                ContentUnavailableView("No Imported Recipes Yet", systemImage: "book", description: Text("Recipes you import appear here for review."))
+            } else {
+                List {
+                    ForEach(harvest.recipes) { recipe in
+                        HStack {
+                            Button {
+                                sharePermissionConfirmed = false
+                                rightsReference = harvest.importerShares[recipe.id]?.rightsReference ?? ""
+                                detail = recipe
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(recipe.title).fontWeight(.medium)
+                                    Text(recipe.source.host).font(.caption).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }.buttonStyle(.plain)
+                            Spacer()
+                            Text(harvest.importerShares[recipe.id]?.sharedAt != nil ? "Shared" : harvest.importerShares[recipe.id] != nil ? "Share Pending" : "On This Mac")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.padding(.vertical, 4)
+                    }
+                }.listStyle(.inset)
+            }
+        }.padding(24)
+    }
+
+    private func recipeDetails(_ recipe: RecipeDraft) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(recipe.title).font(.title2.weight(.semibold))
+                    Spacer()
+                    Button("Done") { detail = nil }.keyboardShortcut(.cancelAction)
+                }
+                Text(recipe.source.host).foregroundStyle(.secondary)
+                if let summary = recipe.summary { Text(summary) }
+                DisclosureGroup("Ingredients") {
+                    ForEach(Array(recipe.ingredientSections.flatMap(\.items).enumerated()), id: \.offset) { _, item in
+                        Text(item.raw).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                DisclosureGroup("Instructions") {
+                    ForEach(Array(recipe.instructionSections.flatMap(\.steps).enumerated()), id: \.offset) { index, instruction in
+                        Text("\(index + 1). \(instruction)").frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                ForEach(Array(recipe.warnings.enumerated()), id: \.offset) { _, warning in
+                    Label(warning, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
+                }
+                if harvest.importerShares[recipe.id]?.sharedAt == nil {
+                    TextField("Public license URL or rights reference", text: $rightsReference)
+                    Toggle("I have permission to share this recipe and its image publicly", isOn: $sharePermissionConfirmed)
+                        .toggleStyle(.checkbox)
+                    Button("Approve for Shared Catalogue") {
+                        harvest.approveImporterShare(recipe, rightsReference: rightsReference, rightsConfirmed: sharePermissionConfirmed)
+                    }.disabled(!sharePermissionConfirmed || rightsReference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !recipe.exportProblems.isEmpty || harvest.isCloudSyncing)
+                    Text("The license or rights reference will be public. Don’t include private details. Private imports stay on this Mac.").font(.caption).foregroundStyle(.secondary)
+                }
+                if let status = harvest.cloudSyncStatus {
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+                if harvest.importerShares[recipe.id] != nil && harvest.importerShares[recipe.id]?.sharedAt == nil {
+                    Button("Retry Sharing") { harvest.retryImporterShares() }.disabled(harvest.isCloudSyncing)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
+        }.frame(width: 560, height: 400)
+    }
+
+    private var statusFooter: some View {
+        HStack {
+            Text(harvest.errorMessage ?? harvest.statusMessage)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            Spacer()
+            if let summary = harvest.lastImportSummary, !working {
+                Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }.padding(.horizontal, 24).padding(.vertical, 10)
+    }
+
+    private var sitesSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Recipe Sites").font(.title2.weight(.semibold))
+            Text("One website per line. Adding a site does not start a scan.")
+                .foregroundStyle(.secondary)
+            TextEditor(text: $siteDraft).font(.system(.body, design: .monospaced))
+                .frame(minHeight: 150).border(.quaternary)
+                .accessibilityLabel("Recipe site list")
+            if !siteMessage.isEmpty { Text(siteMessage).font(.callout).foregroundStyle(.secondary) }
+            HStack {
+                Button("Open List…") { openSiteFile = true }.disabled(savingSites)
+                Spacer()
+                Button("Cancel") { showSiteSheet = false }.keyboardShortcut(.cancelAction).disabled(savingSites)
+                Button("Add Sites") {
+                    savingSites = true
+                    Task {
+                        defer { savingSites = false }
+                        do {
+                            let added = try await harvest.saveImporterSites(siteDraft)
+                            guard let first = added.first else { siteMessage = "No valid HTTP or HTTPS recipe websites found."; return }
+                            var seen = Set<String>()
+                            savedIDs = (ids + added).filter { seen.insert($0).inserted }.joined(separator: "\n")
+                            siteDraft = ""
+                            siteMessage = ""
+                            selectSite(first)
+                            step = .sites
+                            showSiteSheet = false
+                        } catch { siteMessage = "Couldn’t save sites: \(error.localizedDescription)" }
+                    }
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(savingSites || siteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(24).frame(width: 510)
+    }
+
+    private func count(_ step: Step) -> Int {
+        switch step {
+        case .sites: sites.count
+        case .queue: harvest.queuedURLCount
+        case .imported: harvest.recipes.count
+        }
+    }
+
+    private func name(_ link: DiscoveredLink) -> String {
+        if let title = link.title, !title.isEmpty { return title }
+        guard let url = URL(string: link.url) else { return link.url }
+        let slug = url.lastPathComponent.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
+        return slug.isEmpty || slug == "/" ? url.host() ?? link.url : slug.capitalized
+    }
+
+    private func addDirectLinks() {
+        let raw = linkDraft.components(separatedBy: .newlines)
+        harvest.appendImportURLs(raw)
+        linkDraft = ""
+    }
+
+    private func scan(_ ids: [String], refresh: Bool) {
+        harvest.browseSources(withIDs: ids, queueOnly: true, queueResults: false, forceRefresh: refresh)
+    }
+
+    private func reloadReport() {
+        report = siteID.flatMap { harvest.cachedReport(for: $0) }
+    }
+
+    private func selectSite(_ id: String?) {
+        guard siteID != id else { return }
+        siteID = id
+        categoryID = nil
+        picked.removeAll()
+        filter = ""
+        reloadReport()
+    }
+
+    private func selectAvailableSite() {
+        if let siteID, sites.contains(where: { $0.id == siteID }) { return }
+        selectSite(sites.first?.id)
+    }
+
+    private func removeSite(_ id: String) {
+        savedIDs = ids.filter { $0 != id }.joined(separator: "\n")
+        selectAvailableSite()
+    }
+}

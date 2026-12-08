@@ -148,6 +148,20 @@ final class HarvestModel {
     var bulkVerifyProgress: ImportProgress = .idle
     var isCloudSyncing = false
     var cloudSyncStatus: String?
+    private(set) var importerShares: [UUID: ImporterShare] = [:]
+    private var importerSharesLoaded = false
+    typealias ImporterPublisher = @MainActor (RecipeDraft, String) async throws -> Void
+    @ObservationIgnored private var importerPublisher: ImporterPublisher?
+
+    struct ImporterShare: Codable {
+        let approval: String
+        let rightsReference: String
+        var sharedAt: Date?
+    }
+
+    private var importerSharesURL: URL {
+        paths.root.appendingPathComponent("importer-catalogue-outbox.json")
+    }
     /// Past browse sessions, newest first, restored from DiscoveryReports on disk.
     var sessionHistory: [DiscoveryReport] = []
     /// One durable, unfiltered discovery snapshot per source. These summaries let the
@@ -179,6 +193,9 @@ final class HarvestModel {
     /// Explicitly selected sources still waiting their turn (multi-select browsing).
     var sourceRotationQueue: [String] = []
     @ObservationIgnored private var rotationQueueOnly = false
+    @ObservationIgnored private var rotationAddsToQueue = true
+    @ObservationIgnored private var rotationRefreshesCache = false
+    @ObservationIgnored private var isImporterWorkspace = false
     /// Build 101: set when the user presses Stop during autopilot, so the rotation and
     /// mined-import continuation halt instead of rolling on to the next source.
     @ObservationIgnored private var autopilotStopRequested = false
@@ -334,9 +351,11 @@ final class HarvestModel {
         )
     }
 
-    func start() {
+    func start(importerWorkspace: Bool = false, importerPublisher: ImporterPublisher? = nil) {
         guard !hasStarted else { return }
         hasStarted = true
+        isImporterWorkspace = importerWorkspace
+        self.importerPublisher = importerPublisher
 
         if let storageWarning {
             log(.warning, storageWarning)
@@ -375,14 +394,23 @@ final class HarvestModel {
                     await reload()
                 }
             }
-            startServerInboxConsumer()
+            if isImporterWorkspace {
+                do {
+                    try loadImporterShares()
+                    retryImporterShares()
+                } catch {
+                    cloudSyncStatus = "Could not read shared catalogue approvals. No recipes were shared."
+                }
+            } else {
+                startServerInboxConsumer()
+            }
             log(.info, "Stocked Companion is ready.")
             // Historical repair and cache pruning are maintenance, not launch work. Let
             // AppKit finish restoration and accept input before either job touches disk.
             Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(45)) } catch { return }
                 guard let self else { return }
-                await self.runRetroactiveRecipeRepairsIfNeeded()
+                if !self.isImporterWorkspace { await self.runRetroactiveRecipeRepairsIfNeeded() }
                 await self.pruneCaches(quiet: true)
             }
         }
@@ -959,7 +987,7 @@ final class HarvestModel {
                 && detail.recipe.standards.requiredPassed
                 && detail.recipe.exportProblems.isEmpty
                 && detail.recipe.image?.hasLocalFile == true
-            if (isCompleteAutopilotRecipe || threshold > 0),
+            if !isImporterWorkspace, (isCompleteAutopilotRecipe || threshold > 0),
                detail.recipe.reviewState == .needsReview,
                (isCompleteAutopilotRecipe || detail.recipe.confidence >= threshold),
                (isCompleteAutopilotRecipe || detail.recipe.warnings.allSatisfy(Self.isNonBlockingImportWarning)),
@@ -1145,7 +1173,7 @@ final class HarvestModel {
         // Approved recipes are part of Stocked's shared catalogue. Publishing is
         // automatic so every Stocked install can discover them; the setting remains
         // visible as status for older preference files but no longer gates delivery.
-        syncApprovedToCloud()
+        if !isImporterWorkspace { syncApprovedToCloud() }
 
         // A historical refresh is a finite, shrinking backlog. Continue in bounded
         // batches while idle; Stop cancels the chain and leaves every unfinished URL on
@@ -1335,7 +1363,7 @@ final class HarvestModel {
                 // Save the complete, unfiltered source result. Category selections can
                 // change later without forcing another crawl or losing any links.
                 if !fromCache { await self.persistReport(rawReport) }
-                let shouldAutoImport = !addToQueueOnly
+                let shouldAutoImport = !self.isImporterWorkspace && !addToQueueOnly
                     && (self.settings.autoImportVerified || self.settings.autopilot)
                 if shouldAutoImport, !report.confirmed.isEmpty {
                     var candidates = report.confirmed.map(\.url)
@@ -1876,7 +1904,7 @@ final class HarvestModel {
         importDirect(urls)
     }
 
-    private func cachedReport(for sourceID: String) -> DiscoveryReport? {
+    func cachedReport(for sourceID: String) -> DiscoveryReport? {
         let decoder = JSONCoding.decoder()
         if let data = try? Data(contentsOf: sourceCacheURL(for: sourceID)),
            let report = try? decoder.decode(DiscoveryReport.self, from: data) {
@@ -2102,7 +2130,7 @@ final class HarvestModel {
                 let changed = try await recipeStore.setReviewState(state, for: ids)
                 await reload()
                 log(.info, "Marked \(changed.count) recipe\(changed.count == 1 ? "" : "s") as \(state.label).")
-                if state == .approved {
+                if state == .approved && !isImporterWorkspace {
                     syncApprovedToCloud()
                 }
             } catch {
@@ -3085,11 +3113,102 @@ final class HarvestModel {
         return fixed
     }
 
+    private func loadImporterShares() throws {
+        guard !importerSharesLoaded else { return }
+        do {
+            let data = try Data(contentsOf: importerSharesURL)
+            importerShares = try JSONDecoder().decode([UUID: ImporterShare].self, from: data)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            importerShares = [:]
+        }
+        importerSharesLoaded = true
+    }
+
+    private func saveImporterShares(_ records: [UUID: ImporterShare]) throws {
+        try JSONEncoder().encode(records).write(to: importerSharesURL, options: .atomic)
+        importerShares = records
+    }
+
+    private func importerApproval(_ draft: RecipeDraft, rightsReference: String) throws -> String {
+        func isEligibleURL(_ raw: String) -> Bool {
+            guard let url = CooklangFederationPolicy.publicURL(raw) else { return false }
+            return url.query == nil && url.fragment == nil
+        }
+        guard !rightsReference.isEmpty, rightsReference.utf8.count <= 512,
+              !rightsReference.contains(where: \.isNewline),
+              isEligibleURL(draft.source.url),
+              draft.source.canonicalURL.map(isEligibleURL) != false,
+              draft.exportProblems.isEmpty,
+              let approvedImage = draft.image, approvedImage.hasLocalFile,
+              isEligibleURL(approvedImage.originalURL),
+              let file = approvedImage.localPath else {
+            throw MacServiceError.invalidRequest("Approval requires a public license or rights reference, a complete recipe, and public HTTPS recipe and image links without tracking or sign-in details.")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let recipe = try encoder.encode(draft)
+        let image = try Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe)
+        return Hashing.sha256(recipe.base64EncodedString() + "." + Hashing.sha256(image.base64EncodedString()) + "." + rightsReference)
+    }
+
+    func approveImporterShare(_ draft: RecipeDraft, rightsReference: String, rightsConfirmed: Bool) {
+        guard rightsConfirmed, !isCloudSyncing else { return }
+        do {
+            try loadImporterShares()
+            let reference = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
+            let approval = try importerApproval(draft, rightsReference: reference)
+            if importerShares[draft.id]?.approval != approval {
+                var records = importerShares
+                records[draft.id] = ImporterShare(approval: approval, rightsReference: reference)
+                try saveImporterShares(records)
+            }
+            cloudSyncStatus = importerShares[draft.id]?.sharedAt == nil ? "Approval saved. Recipe is queued for the shared catalogue." : "This recipe is already shared."
+            retryImporterShares()
+        } catch {
+            cloudSyncStatus = error.localizedDescription
+        }
+    }
+
+    func retryImporterShares() {
+        guard !isCloudSyncing, importerSharesLoaded else { return }
+        let pending = importerShares.filter { $0.value.sharedAt == nil }
+        guard !pending.isEmpty else { return }
+        // Delivery is gated by the authenticated catalogue management contract. The
+        // older generic Worker key and historical approved list are not permission.
+        guard let importerPublisher = importerPublisher ?? HarvestCloudSync.configuredImporterPublisher() else {
+            cloudSyncStatus = "\(pending.count) approved for sharing. Catalogue delivery is not configured."
+            return
+        }
+        isCloudSyncing = true
+        Task {
+            defer { isCloudSyncing = false }
+            var shared = 0
+            for (id, approval) in pending.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
+                guard let draft = recipes.first(where: { $0.id == id }),
+                      (try? importerApproval(draft, rightsReference: approval.rightsReference)) == approval.approval else {
+                    continue // Editing the recipe or its image requires fresh approval.
+                }
+                do {
+                    try await importerPublisher(draft, approval.rightsReference)
+                    var records = importerShares
+                    records[id]?.sharedAt = Date()
+                    try saveImporterShares(records)
+                    shared += 1
+                } catch {
+                    // Leave the record durable. A retry sends the same recipe ID.
+                    break
+                }
+            }
+            let remaining = importerShares.values.filter { $0.sharedAt == nil }.count
+            cloudSyncStatus = remaining == 0 ? "\(shared) added to the shared catalogue." : "\(shared) shared; \(remaining) pending. Retry delivery or review changed recipes."
+        }
+    }
+
     /// Pushes every approved, image-complete recipe (and its image bytes) to the
     /// Stocked Worker's harvest cache, where the household and the iOS app can read
     /// them back. Safe to run repeatedly — the Worker stores by recipe id.
     func syncApprovedToCloud() {
-        guard !isCloudSyncing else { return }
+        guard !isImporterWorkspace, !isCloudSyncing else { return }
         guard MacWorkerClient.isConfigured else {
             cloudSyncStatus = "The Worker key isn't configured (Secrets.xcconfig), so nothing can upload."
             return
@@ -3118,6 +3237,7 @@ final class HarvestModel {
     /// Publishes the Recipes-sidebar collection, including recipes that predate the
     /// Harvester approval flow. Safe on every launch because the Worker upserts by UUID.
     func syncKitchenToCloud(_ recipes: [UserRecipe], force: Bool = true) {
+        guard !isImporterWorkspace else { return }
         let publicImports = recipes.filter { $0.lastWriterID != "shared-catalogue" && MacRecipeImagePolicy.isPublicImport($0) }
         // Failed image validation is not evidence that an imported recipe is personal.
         let personalIDs = Set(recipes.filter {
@@ -3251,7 +3371,7 @@ final class HarvestModel {
     /// Browses a hand-picked set of sources one after another — the multi-select
     /// dropdown's "Browse N sources" button. `queueOnly` collects links into the queue
     /// instead of importing as it goes.
-    func browseSources(withIDs ids: [String], queueOnly: Bool = false, queueResults: Bool = true) {
+    func browseSources(withIDs ids: [String], queueOnly: Bool = false, queueResults: Bool = true, forceRefresh: Bool = false) {
         guard !isDiscovering else { return }
         let eligible = ids.compactMap { id in
             sources.first { $0.id == id && $0.enabled && $0.discoveryMode.supportsDiscovery }
@@ -3261,11 +3381,13 @@ final class HarvestModel {
             return
         }
         rotationQueueOnly = queueOnly
+        rotationAddsToQueue = queueResults
+        rotationRefreshesCache = forceRefresh
         sourceRotationQueue = eligible.dropFirst().map(\.id)
         if !sourceRotationQueue.isEmpty {
             log(.info, "Browsing \(eligible.count) selected sources, starting with \(first.name).")
         }
-        discover(first, addToQueueOnly: queueOnly, queueResults: queueResults)
+        discover(first, addToQueueOnly: queueOnly, forceRefresh: forceRefresh, queueResults: queueResults)
     }
 
     // MARK: - Autopilot (Build 101)
@@ -3332,8 +3454,10 @@ final class HarvestModel {
             let nextID = sourceRotationQueue.removeFirst()
             guard let source = sources.first(where: { $0.id == nextID }) else { continue }
             let queueOnly = rotationQueueOnly
+            let queueResults = rotationAddsToQueue
+            let forceRefresh = rotationRefreshesCache
             // A fresh task so the caller's `isDiscovering` cleanup lands first.
-            Task { [weak self] in self?.discover(source, addToQueueOnly: queueOnly) }
+            Task { [weak self] in self?.discover(source, addToQueueOnly: queueOnly, forceRefresh: forceRefresh, queueResults: queueResults) }
             return true
         }
         return false
@@ -3359,6 +3483,70 @@ final class HarvestModel {
     ///   • JSON — an array of full source profiles (the same shape as sources.json), or
     ///   • plain text / CSV — one site per line: a URL or domain, optionally
     ///     "Name | url", "Name, url" or "Name<TAB>url". Lines starting with # are notes.
+    /// Register pasted sites without changing existing profile policy or starting a scan.
+    /// Returns the saved existing/new IDs so the importer can display just this working set.
+    func saveImporterSites(_ raw: String) async throws -> [String] {
+        let profiles = Self.importerSiteProfiles(raw)
+        let existing = try await sourceRegistry.all()
+        var seen = Set<String>()
+        var newProfiles: [SourceProfile] = []
+        var ids: [String] = []
+        for profile in profiles {
+            let domain = profile.domains.first ?? ""
+            let submittedPath = URL(string: profile.baseURL)?.path ?? ""
+            let existingProfile = existing.first { candidate in
+                let sameAddress = candidate.baseURL == profile.baseURL
+                let sameRoot = (submittedPath.isEmpty || submittedPath == "/") &&
+                    candidate.domains.contains(domain) &&
+                    (URL(string: candidate.baseURL)?.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty == true)
+                return (sameAddress || sameRoot) && candidate.enabled && candidate.discoveryMode.supportsDiscovery
+            }
+            if existingProfile == nil, existing.contains(where: { $0.id == profile.id }) {
+                // Preserve existing disabled or manual-only source policies.
+                continue
+            }
+            let id = existingProfile?.id ?? profile.id
+            guard seen.insert(id).inserted else { continue }
+            ids.append(id)
+            if existingProfile == nil { newProfiles.append(profile) }
+        }
+        if !newProfiles.isEmpty { try await sourceRegistry.save(all: newProfiles) }
+        await reload()
+        return ids
+    }
+
+    nonisolated static func importerSiteProfiles(_ raw: String) -> [SourceProfile] {
+        // Validate the address field itself; never infer a URL from the display name.
+        raw.components(separatedBy: .newlines).prefix(256).compactMap { line in
+            let entry = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !entry.isEmpty, !entry.hasPrefix("#"), !entry.hasPrefix("//") else { return nil }
+            let separator = entry.firstIndex { $0 == "|" || $0 == "\t" }
+                ?? (entry.contains("://") && entry.firstIndex(of: ",").map({
+                    !entry[..<$0].contains("://")
+                }) == true ? entry.firstIndex(of: ",") : nil)
+            let name = separator.map { String(entry[..<$0]).trimmingCharacters(in: .whitespacesAndNewlines) }
+            let address = separator.map { String(entry[entry.index(after: $0)...]) } ?? entry
+            let clean = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = clean.contains("://") ? clean : "https://" + clean
+            guard !clean.contains(where: \.isWhitespace),
+                  let url = CooklangFederationPolicy.publicURL(value), url.query == nil, url.fragment == nil,
+                  let host = url.host?.lowercased(),
+                  var profile = Self.parseSourceList(host).first else { return nil }
+            if let name, !name.isEmpty { profile.name = name }
+            let normalized = URLSafety.normalized(url)
+            profile.baseURL = normalized.absoluteString
+            if !normalized.path.isEmpty, normalized.path != "/" {
+                profile.id += "-" + String(Hashing.sha256(normalized.absoluteString).prefix(12))
+                if normalized.pathExtension.lowercased() == "xml" {
+                    profile.sitemapURLs = [normalized.absoluteString]
+                } else {
+                    profile.discoveryMode = .htmlListing
+                }
+            }
+            return profile
+        }
+    }
+
     func importSourcesFromFile() {
         let panel = NSOpenPanel()
         panel.title = "Update the source list"

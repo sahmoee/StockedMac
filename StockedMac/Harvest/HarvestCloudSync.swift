@@ -20,6 +20,7 @@
 
 import Foundation
 import ImageIO
+import Security
 
 @MainActor
 enum HarvestCloudSync {
@@ -35,6 +36,76 @@ enum HarvestCloudSync {
     /// Image budget per upload. Below the household-sync ceiling on purpose: this cache
     /// serves lists, not wallpaper.
     private static let maxImageBytes = 350_000
+
+    /// Separate operator grant. Never fall back to the general Worker key or use
+    /// a Keychain item that requires interaction, so app launch cannot prompt.
+    static func configuredImporterPublisher() -> HarvestModel.ImporterPublisher? {
+        guard MacWorkerClient.isConfigured,
+              let base = MacWorkerClient.endpoint, base.scheme == "https",
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+              let token = publisherToken() else { return nil }
+        return { draft, rightsReference in
+            try await pushImporterDraft(draft, rightsReference: rightsReference, base: base, token: token)
+        }
+    }
+
+    private static func publisherToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.sowens.stockedmac.recipe-catalogue",
+            kSecAttrAccount as String: "operator-publisher",
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecReturnData as String: true,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
+            kSecAttrSynchronizable as String: false
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data, let token = String(data: data, encoding: .utf8),
+              (32...128).contains(token.utf8.count),
+              token.utf8.allSatisfy({
+                  (65...90).contains($0) || (97...122).contains($0) ||
+                      (48...57).contains($0) || $0 == 45 || $0 == 95
+              }) else { return nil }
+        return token
+    }
+
+    private static func pushImporterDraft(_ draft: RecipeDraft, rightsReference: String, base: URL, token: String) async throws {
+        var recipe = payload(for: draft)
+        // Asset bytes and local paths never leave the Mac from this route.
+        recipe.removeValue(forKey: "image")
+        recipe["portableSource"] = ["catalogueSharingApproved": true]
+        recipe["license"] = rightsReference
+        let body: [String: Any] = ["schemaVersion": 1, "recipes": [recipe]]
+        var request = URLRequest(url: base.appendingPathComponent("harvest/approved-cache"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        MacBuildConfig.authorizeWorkerRequest(&request)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: CatalogueNoRedirects())
+        guard let http = response as? HTTPURLResponse else {
+            throw MacServiceError.malformedResponse("The catalogue did not respond.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw MacServiceError.httpStatus(http.statusCode, nil)
+        }
+        guard let receipt = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              receipt["ok"] as? Bool == true,
+              (receipt["stored"] as? Int == 1 || receipt["duplicatesSkipped"] as? Int == 1) else {
+            throw MacServiceError.malformedResponse("The catalogue did not confirm the recipe.")
+        }
+    }
+
+    private final class CatalogueNoRedirects: NSObject, URLSessionTaskDelegate {
+        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
+                                    willPerformHTTPRedirection response: HTTPURLResponse,
+                                    newRequest request: URLRequest,
+                                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
 
     static func push(_ drafts: [RecipeDraft]) async throws -> PushResult {
         guard let base = URL(string: MacBuildConfig.receiptWorkerURL) else {
@@ -234,11 +305,8 @@ enum HarvestCloudSync {
         if let url = draft.image?.originalURL.nilIfBlank { dict["imageURL"] = url }
         if let servings = draft.servings, servings > 0 { dict["servings"] = max(1, Int(servings.rounded())) }
         if let prep = times.prepMinutes { dict["prepTime"] = minutesLabel(prep) }
-        if let cook = times.cookMinutes {
-            dict["cookTime"] = minutesLabel(cook)
-        } else if let total = times.totalMinutes {
-            dict["cookTime"] = minutesLabel(total)
-        }
+        if let cook = times.cookMinutes { dict["cookTime"] = minutesLabel(cook) }
+        if let total = times.totalMinutes { dict["totalTime"] = minutesLabel(total) }
         return dict
     }
 
