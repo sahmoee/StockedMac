@@ -1011,8 +1011,13 @@ final class HarvestModel {
         } else if !outcome.mined.isEmpty {
             importProgress.failed += 1
             persistMinedLinks(outcome.mined, for: outcome.url)
-            let added = prependImportURLs(outcome.mined)
-            log(.info, "Category page cached; queued \(added) newly found recipe link\(added == 1 ? "" : "s").", url: outcome.url)
+            if isImporterWorkspace {
+                log(.info, "Category page cached. Scan this listing in Sites to choose recipes.", url: outcome.url)
+                lastFailures.append(ImportFailure(url: outcome.url, reason: "This is a category page. Add it in Sites to select recipes."))
+            } else {
+                let added = prependImportURLs(outcome.mined)
+                log(.info, "Category page cached; queued \(added) newly found recipe link\(added == 1 ? "" : "s").", url: outcome.url)
+            }
         } else {
             importProgress.failed += 1
             if let host, Self.countsTowardHostCircuitBreaker(outcome.error) {
@@ -1127,7 +1132,7 @@ final class HarvestModel {
     private func finishImportRun() async {
         // Recover images before approval publishes drafts to the shared catalogue.
         // Images are optional, but recovered artwork belongs in the first published copy.
-        if settings.autoFetchMissingImages {
+        if !isImporterWorkspace, settings.autoFetchMissingImages {
             let recovered = await fetchMissingImagesInternal(quiet: true)
             if recovered > 0 { await reload() }
         }
@@ -1166,7 +1171,8 @@ final class HarvestModel {
         // instead of one Activity entry per category/hub page opened. Mining is plumbing —
         // what the user should see is the recipes it turned up, not the pages it visited.
         // The run in one line, kept until the next run starts.
-        lastImportSummary = "Imported \(importProgress.succeeded) · auto-approved \(autoApprovedThisRun) · failed \(importProgress.failed)"
+        let approvalSummary = isImporterWorkspace ? "" : " · auto-approved \(autoApprovedThisRun)"
+        lastImportSummary = "Imported \(importProgress.succeeded)\(approvalSummary) · failed \(importProgress.failed)"
             + (skippedByBreaker > 0 ? " · \(skippedByBreaker) skipped by the circuit breaker" : "")
             + (lastFailures.isEmpty ? "" : " — the failures are listed below with retry.")
 
