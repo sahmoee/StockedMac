@@ -464,7 +464,7 @@ struct MacImporterView: View {
     private var sitesSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Add Recipe Sites").font(.title2.weight(.semibold))
-            Text("One website per line. Adding a site does not start a scan.")
+            Text("One public HTTPS website per line. Adding sites does not start a scan.")
                 .foregroundStyle(.secondary)
             TextEditor(text: $siteDraft).font(.system(.body, design: .monospaced))
                 .frame(minHeight: 150).border(.quaternary)
@@ -480,7 +480,7 @@ struct MacImporterView: View {
                         defer { savingSites = false }
                         do {
                             let added = try await harvest.saveImporterSites(siteDraft)
-                            guard let first = added.first else { siteMessage = "No valid HTTP or HTTPS recipe websites found."; return }
+                            guard let first = added.first else { siteMessage = "No valid public HTTPS websites found."; return }
                             var seen = Set<String>()
                             savedIDs = (ids + added).filter { seen.insert($0).inserted }.joined(separator: "\n")
                             siteDraft = ""
@@ -512,8 +512,15 @@ struct MacImporterView: View {
     }
 
     private func addDirectLinks() {
-        let raw = linkDraft.components(separatedBy: .newlines)
-        harvest.appendImportURLs(raw)
+        let valid = linkDraft.components(separatedBy: .newlines).compactMap {
+            CooklangFederationPolicy.publicURL($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        guard !valid.isEmpty else {
+            harvest.errorMessage = "Enter a public HTTPS recipe link."
+            return
+        }
+        harvest.errorMessage = nil
+        harvest.appendImportURLs(valid.map(\.absoluteString))
         linkDraft = ""
     }
 
