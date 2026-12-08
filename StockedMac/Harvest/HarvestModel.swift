@@ -3223,6 +3223,19 @@ final class HarvestModel {
         }
     }
 
+    func cancelImporterShare(_ id: UUID) {
+        guard !isCloudSyncing,
+              let approval = importerShares[id], approval.sharedAt == nil else { return }
+        do {
+            var records = importerShares
+            records.removeValue(forKey: id)
+            try saveImporterShares(records)
+            cloudSyncStatus = "Pending share canceled. The recipe stays on this Mac."
+        } catch {
+            cloudSyncStatus = error.localizedDescription
+        }
+    }
+
     func retryImporterShares() {
         guard !isCloudSyncing, importerSharesLoaded else { return }
         let pending = importerShares.filter { $0.value.sharedAt == nil }

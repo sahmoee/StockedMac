@@ -24,7 +24,7 @@ Delivery uses the existing HTTPS Worker base with the additive
 Mac's unsynced Keychain (service `com.sowens.stockedmac.recipe-catalogue`, account
 `operator-publisher`). The regular app key alone cannot authorize it; the Mac
 won't ask for Keychain access on launch or follow redirects. Missing authorization,
-transport errors and unconfirmed writes leave approvals pending. Device support
+transport errors and unconfirmed writes leave approvals pending. Pending shares can be canceled before delivery. Device support
 depends on the compatible public feed being deployed and the client reading that
 feed. Do not put the operator credential in builds, tests, logs, or Git.
 

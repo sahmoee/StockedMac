@@ -482,7 +482,10 @@ struct MacImporterView: View {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                 }
                 if harvest.importerShares[recipe.id] != nil && harvest.importerShares[recipe.id]?.sharedAt == nil {
-                    Button("Retry Sharing") { harvest.retryImporterShares() }.disabled(harvest.isCloudSyncing)
+                    HStack {
+                        Button("Retry Sharing") { harvest.retryImporterShares() }
+                        Button("Cancel Pending Share") { harvest.cancelImporterShare(recipe.id) }
+                    }.disabled(harvest.isCloudSyncing)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
         }.frame(width: 560, height: 400)

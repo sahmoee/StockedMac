@@ -126,11 +126,16 @@ enum HarvestCloudSync {
         third.retryImporterShares()
         await third.waitForRetry()
 
-        var passwordLink = recipe
-        passwordLink = .init(id: UUID(), title: "Private", source: .init(url: "https://kitchen.example/private?token=example", canonicalURL: nil), image: recipe.image)
+        let cancel = Harness(root.appendingPathComponent("cancel-fixture.json"), [recipe])
+        cancel.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true)
+        cancel.cancelImporterShare(recipe.id)
+        let reopened = Harness(cancel.importerSharesURL, [recipe])
+        try reopened.load()
+        precondition(reopened.importerShares.isEmpty)
+        let passwordLink = RecipeDraft(id: UUID(), title: "Private", source: .init(url: "https://kitchen.example/private?token=example", canonicalURL: nil), image: recipe.image)
         third.approveImporterShare(passwordLink, rightsReference: rights, rightsConfirmed: true)
         precondition(third.importerShares[passwordLink.id] == nil)
-        print("7 Mac outbox cases passed: consent, fail-closed, restart, retry, changed image, receipt, private link")
+        print("8 Mac outbox cases passed: consent, fail-closed, restart, retry, changed image, receipt, cancellation, private link")
 
         third.queue = ["https://kitchen.example/one", "https://elsewhere.example/two"]
         precondition(third.importerShareBatchHost == nil)
