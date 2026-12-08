@@ -416,7 +416,7 @@ struct MacImporterView: View {
             Text("Share eligible recipes from \(harvest.importerShareBatchHost ?? "this site") as they import. Updated or unverified recipes need review first.")
                 .foregroundStyle(.secondary)
             TextField("Public license URL or rights reference", text: $batchRights)
-            Toggle("I have permission to share each recipe and its photo publicly", isOn: $batchConsent).toggleStyle(.checkbox)
+            Toggle("I can share each recipe and host a public copy of its photo", isOn: $batchConsent).toggleStyle(.checkbox)
             Text("Recipes without a verified publication-ready photo stay in Queue.").font(.caption).foregroundStyle(.secondary)
             Text("The rights reference will be public. Don’t include private details.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -505,12 +505,12 @@ struct MacImporterView: View {
                 }
                 if harvest.importerShares[recipe.id]?.sharedAt == nil {
                     TextField("Public license URL or rights reference", text: $rightsReference)
-                    Toggle("I have permission to share this recipe and its photo publicly", isOn: $sharePermissionConfirmed)
+                    Toggle("I can share this recipe and host a public copy of its photo", isOn: $sharePermissionConfirmed)
                         .toggleStyle(.checkbox)
                     Button("Approve for Shared Catalogue") {
                         harvest.approveImporterShare(recipe, rightsReference: rightsReference, rightsConfirmed: sharePermissionConfirmed)
                     }.disabled(!sharePermissionConfirmed || rightsReference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !recipe.exportProblems.isEmpty || harvest.isCloudSyncing)
-                    Text("The license or rights reference will be public. Don’t include private details. Recipes that still need approval stay in Queue.").font(.caption).foregroundStyle(.secondary)
+                    Text("The publisher is credited. The rights reference stays with the catalogue operator. Recipes that still need approval stay in Queue.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let status = harvest.cloudSyncStatus {
                     Text(status).font(.caption).foregroundStyle(.secondary)

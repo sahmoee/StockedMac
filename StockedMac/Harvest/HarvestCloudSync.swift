@@ -19,6 +19,7 @@
 // the same guarantee the kitchen does: nothing without a picture.
 
 import Foundation
+import CryptoKit
 import ImageIO
 import Security
 import LocalAuthentication
@@ -45,8 +46,8 @@ enum HarvestCloudSync {
               let base = MacWorkerClient.endpoint, base.scheme == "https",
               base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
               let token = publisherToken() else { return nil }
-        return { draft, rightsReference in
-            try await pushImporterDraft(draft, rightsReference: rightsReference, base: base, token: token)
+        return { draft, rightsReference, photo in
+            try await pushImporterDraft(draft, rightsReference: rightsReference, originalPhoto: photo, base: base, token: token)
         }
     }
 
@@ -73,9 +74,9 @@ enum HarvestCloudSync {
         return token
     }
 
-    private static func pushImporterDraft(_ draft: RecipeDraft, rightsReference: String, base: URL, token: String) async throws {
+    private static func pushImporterDraft(_ draft: RecipeDraft, rightsReference: String, originalPhoto: Data, base: URL, token: String) async throws {
         var recipe = payload(for: draft)
-        // Asset bytes and local paths never leave the Mac from this route.
+        // Only the reviewed recipe and a clean copy of its reviewed photo can leave the Mac.
         recipe.removeValue(forKey: "image")
         guard let image = recipe["imageURL"] as? String,
               let url = CooklangFederationPolicy.publicURL(image),
@@ -84,9 +85,15 @@ enum HarvestCloudSync {
             throw MacServiceError.invalidRequest("A public recipe photo is required.")
         }
         recipe["portableSource"] = ["catalogueSharingApproved": true]
-        recipe["license"] = rightsReference
-        let body: [String: Any] = ["schemaVersion": 1, "recipes": [recipe]]
-        var request = URLRequest(url: base.appendingPathComponent("harvest/approved-cache"))
+        guard let encoded = downsampledJPEG(originalPhoto, toAtMost: maxImageBytes),
+              let photo = withoutJPEGMetadata(encoded),
+              MacRecipeImagePolicy.isVerifiedCatalogueImage(photo) else {
+            throw MacServiceError.invalidRequest("The approved photo could not be prepared for sharing.")
+        }
+        let digest = SHA256.hash(data: photo).map { String(format: "%02x", $0) }.joined()
+        let body: [String: Any] = ["schemaVersion": 2, "recipe": recipe, "rehostingApproved": true,
+                                   "rightsReference": rightsReference, "photoJPEG": photo.base64EncodedString()]
+        var request = URLRequest(url: base.appendingPathComponent("harvest/managed-approved-cache"))
         request.httpMethod = "POST"
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -102,7 +109,8 @@ enum HarvestCloudSync {
         }
         guard let receipt = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               receipt["ok"] as? Bool == true,
-              (receipt["stored"] as? Int == 1 || receipt["duplicatesSkipped"] as? Int == 1) else {
+              receipt["schemaVersion"] as? Int == 2, receipt["stored"] as? Int == 1,
+              receipt["photoDigest"] as? String == digest else {
             throw MacServiceError.malformedResponse("The catalogue did not confirm the recipe.")
         }
     }
@@ -382,6 +390,30 @@ enum HarvestCloudSync {
     // MARK: - Image downsampling
 
     /// Same approach as MacHarvestBridge.downsampled, tuned to this cache's budget.
+    /// ImageIO adds EXIF/IPTC marker blocks even when only pixel data was supplied.
+    /// Keep the JPEG coding segments and scan; discard the optional metadata blocks.
+    private static func withoutJPEGMetadata(_ source: Data) -> Data? {
+        let bytes = Array(source)
+        guard bytes.count >= 4, bytes[0] == 0xff, bytes[1] == 0xd8 else { return nil }
+        var output = Data(bytes.prefix(2))
+        var offset = 2
+        while offset + 4 < bytes.count {
+            let marker = bytes[offset + 1]
+            let length = Int(bytes[offset + 2]) * 256 + Int(bytes[offset + 3])
+            let end = offset + 2 + length
+            guard bytes[offset] == 0xff, length >= 2, end < bytes.count else { return nil }
+            if marker == 0xda {
+                output.append(contentsOf: bytes[offset...])
+                return output
+            }
+            if !(0xe1...0xef).contains(marker) && marker != 0xfe {
+                output.append(contentsOf: bytes[offset..<end])
+            }
+            offset = end
+        }
+        return nil
+    }
+
     private static func downsampledJPEG(_ data: Data, toAtMost limit: Int) -> Data? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         for edge in [1000, 800, 600, 450] as [Int] {

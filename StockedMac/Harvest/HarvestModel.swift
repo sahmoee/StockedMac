@@ -150,7 +150,7 @@ final class HarvestModel {
     var cloudSyncStatus: String?
     private(set) var importerShares: [UUID: ImporterShare] = [:]
     private var importerSharesLoaded = false
-    typealias ImporterPublisher = @MainActor (RecipeDraft, String) async throws -> Void
+    typealias ImporterPublisher = @MainActor (RecipeDraft, String, Data) async throws -> Void
     @ObservationIgnored private var importerPublisher: ImporterPublisher?
 
     struct ImporterShare: Codable {
@@ -3234,7 +3234,7 @@ final class HarvestModel {
         return url
     }
 
-    private func importerApproval(_ draft: RecipeDraft, rightsReference: String) throws -> String {
+    private func importerApprovalSnapshot(_ draft: RecipeDraft, rightsReference: String) throws -> (approval: String, photo: Data) {
         guard !rightsReference.isEmpty, rightsReference.utf8.count <= 512,
               !rightsReference.contains(where: \.isNewline),
               importerPublicShareURL(draft.source.url) != nil,
@@ -3251,14 +3251,19 @@ final class HarvestModel {
         let photoFile = URL(fileURLWithPath: file)
         let size = try photoFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard (4_097...12_000_000).contains(size),
-              let data = try? Data(contentsOf: photoFile, options: .mappedIfSafe),
+              let data = try? Data(contentsOf: photoFile),
               MacRecipeImagePolicy.isVerifiedCatalogueImage(data) else {
             throw MacServiceError.invalidRequest("The cached photo does not decode as a complete recipe image.")
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let recipe = try encoder.encode(draft)
-        return Hashing.sha256(recipe.base64EncodedString() + "." + Hashing.sha256(data.base64EncodedString()) + "." + rightsReference)
+        return (Hashing.sha256("managed-photo-hosting-v2." + recipe.base64EncodedString() + "." +
+                               Hashing.sha256(data.base64EncodedString()) + "." + rightsReference), data)
+    }
+
+    private func importerApproval(_ draft: RecipeDraft, rightsReference: String) throws -> String {
+        try importerApprovalSnapshot(draft, rightsReference: rightsReference).approval
     }
 
     private func saveImporterApproval(_ draft: RecipeDraft, rightsReference: String) throws {
@@ -3316,12 +3321,13 @@ final class HarvestModel {
             var shared = 0
             for (id, approval) in pending.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
                 guard let draft = recipes.first(where: { $0.id == id }),
-                      (try? importerApproval(draft, rightsReference: approval.rightsReference)) == approval.approval else {
+                      let snapshot = try? importerApprovalSnapshot(draft, rightsReference: approval.rightsReference),
+                      snapshot.approval == approval.approval else {
                     saveImporterReview(id, reason: "The recipe or its image changed. Confirm permission again.")
                     continue
                 }
                 do {
-                    try await importerPublisher(draft, approval.rightsReference)
+                    try await importerPublisher(draft, approval.rightsReference, snapshot.photo)
                     var records = importerShares
                     records[id]?.sharedAt = Date()
                     try saveImporterShares(records)
