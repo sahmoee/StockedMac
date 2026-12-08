@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Exercise the exact Mac approval/retry methods with synthetic data and a fake publisher."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+model = (ROOT / 'StockedMac/Harvest/HarvestModel.swift').read_text()
+methods = model.split('    private func loadImporterShares()', 1)[1].split(
+    '    /// Pushes every approved', 1)[0]
+value_type = model.split('    struct ImporterShare: Codable', 1)[1].split(
+    '    private var importerSharesURL:', 1)[0]
+swift = r'''
+import CryptoKit
+import Foundation
+
+struct Source: Codable { let url: String; let canonicalURL: String? }
+struct Image: Codable { let originalURL: String; let localPath: String?; var hasLocalFile: Bool { localPath != nil } }
+struct RecipeDraft: Codable {
+    let id: UUID
+    var title: String
+    let source: Source
+    let image: Image?
+    var exportProblems: [String] { title.isEmpty ? ["missing title"] : [] }
+}
+enum CooklangFederationPolicy {
+    static func publicURL(_ text: String) -> URL? {
+        guard let url = URL(string: text), url.scheme == "https", url.host == "kitchen.example",
+              url.user == nil else { return nil }
+        return url
+    }
+}
+enum Hashing {
+    static func sha256(_ value: String) -> String { SHA256.hash(data: Data(value.utf8)).description }
+}
+enum MacServiceError: Error {
+    case invalidRequest(String)
+}
+enum HarvestCloudSync {
+    @MainActor static func configuredImporterPublisher() -> Harness.ImporterPublisher? { nil }
+}
+
+@MainActor final class Harness {
+    typealias ImporterPublisher = @MainActor (RecipeDraft, String) async throws -> Void
+    var importerShares: [UUID: ImporterShare] = [:]
+    var importerSharesLoaded = false
+    var importerPublisher: ImporterPublisher?
+    var isCloudSyncing = false
+    var cloudSyncStatus: String?
+    var recipes: [RecipeDraft] = []
+    let importerSharesURL: URL
+    init(_ url: URL, _ recipes: [RecipeDraft]) {
+        importerSharesURL = url
+        self.recipes = recipes
+    }
+    func load() throws { try loadImporterShares() }
+    func waitForRetry() async {
+        while isCloudSyncing { await Task.yield() }
+    }
+    struct ImporterShare: Codable''' + value_type + '''
+    private func loadImporterShares()''' + methods + r'''
+}
+
+@main struct Check {
+    @MainActor static func main() async throws {
+        let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let file = root.appendingPathComponent("outbox.json")
+        let image = root.appendingPathComponent("image-fixture")
+        try Data("synthetic image".utf8).write(to: image)
+        let recipe = RecipeDraft(id: UUID(), title: "Synthetic lunch",
+                                 source: .init(url: "https://kitchen.example/lunch", canonicalURL: nil),
+                                 image: .init(originalURL: "https://kitchen.example/image.jpg", localPath: image.path))
+        let rights = "https://kitchen.example/permission"
+        let first = Harness(file, [recipe])
+        first.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: false)
+        precondition(!FileManager.default.fileExists(atPath: file.path))
+        first.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true)
+        precondition(first.importerShares[recipe.id]?.sharedAt == nil)
+        precondition(first.cloudSyncStatus?.contains("not configured") == true)
+
+        let second = Harness(file, [recipe])
+        try second.load()
+        precondition(second.importerShares[recipe.id]?.rightsReference == rights)
+        var attempts = 0
+        second.importerPublisher = { draft, reference in
+            precondition(draft.id == recipe.id && reference == rights)
+            attempts += 1
+            throw URLError(.cannotConnectToHost)
+        }
+        second.retryImporterShares()
+        await second.waitForRetry()
+        precondition(attempts == 1 && second.importerShares[recipe.id]?.sharedAt == nil)
+
+        try Data("synthetic image changed".utf8).write(to: image)
+        second.retryImporterShares()
+        await second.waitForRetry()
+        precondition(attempts == 1 && second.importerShares[recipe.id]?.sharedAt == nil)
+
+        second.importerPublisher = { draft, reference in
+            attempts += 1
+            precondition(draft.id == recipe.id && reference == rights)
+        }
+        second.approveImporterShare(recipe, rightsReference: rights, rightsConfirmed: true)
+        await second.waitForRetry()
+        precondition(attempts == 2 && second.importerShares[recipe.id]?.sharedAt != nil)
+
+        let third = Harness(file, [recipe])
+        try third.load()
+        precondition(third.importerShares[recipe.id]?.sharedAt != nil)
+        third.importerPublisher = { _, _ in preconditionFailure("Published twice") }
+        third.retryImporterShares()
+        await third.waitForRetry()
+
+        var passwordLink = recipe
+        passwordLink = .init(id: UUID(), title: "Private", source: .init(url: "https://kitchen.example/private?token=example", canonicalURL: nil), image: recipe.image)
+        third.approveImporterShare(passwordLink, rightsReference: rights, rightsConfirmed: true)
+        precondition(third.importerShares[passwordLink.id] == nil)
+        print("7 Mac outbox cases passed: consent, fail-closed, restart, retry, changed image, receipt, private link")
+    }
+}
+'''
+with tempfile.TemporaryDirectory(prefix='stocked-importer-outbox.') as folder:
+    path = Path(folder) / 'Test.swift'
+    executable = Path(folder) / 'outbox-test'
+    path.write_text(swift)
+    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(path), '-o', str(executable)], check=True)
+    subprocess.run([str(executable), folder], check=True)
