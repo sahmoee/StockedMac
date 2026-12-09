@@ -24,6 +24,7 @@ struct MacImporterView: View {
     @State private var sharedVisibleLimit = 80
     @State private var sharedDetail: MacApprovedCatalogueRecipe?
     @State private var sharedMatches: [MacApprovedCatalogueRecipe] = []
+    @State private var sharedAppliedQuery = ""
     @AppStorage("stocked.importer.siteIDs") private var savedIDs = ""
     @State private var step: Step = .sites
     @State private var siteID: String?
@@ -234,11 +235,15 @@ struct MacImporterView: View {
         .sheet(isPresented: $showPortable) { MacRecipeInterchangeView(isExportOnly: true).macThemedSurface() }
         .sheet(isPresented: $showBatchApproval) { batchApprovalSheet }
         .sheet(item: $sharedDetail) { entry in sharedRecipeDetails(entry) }
-        .task(id: SharedSearchRevision(query: sharedQuery, entries: sharedCatalogue.catalogueRecipes.map(\.catalogueID))) {
+        .task(id: SharedSearchRevision(query: sharedQuery,
+                                       generation: sharedCatalogue.catalogueGeneration,
+                                       active: step == .shared)) {
             guard step == .shared else { return }
             let query = sharedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if query.isEmpty {
                 sharedMatches = []
+                sharedAppliedQuery = ""
+                sharedVisibleLimit = 80
                 return
             }
             do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
@@ -252,6 +257,7 @@ struct MacImporterView: View {
             }.value
             guard !Task.isCancelled else { return }
             sharedMatches = filtered
+            sharedAppliedQuery = query
             sharedVisibleLimit = 80
         }
         .sheet(item: $detail) { recipeDetails($0) }
@@ -600,7 +606,8 @@ struct MacImporterView: View {
 
     private struct SharedSearchRevision: Equatable {
         let query: String
-        let entries: [String]
+        let generation: Int
+        let active: Bool
     }
 
     private var sharedCataloguePage: some View {
@@ -619,7 +626,10 @@ struct MacImporterView: View {
                 if sharedCatalogue.isSyncing { ProgressView().controlSize(.small) }
                 Text(sharedCatalogue.status).font(.caption).foregroundStyle(.secondary)
             }
-            if visible.isEmpty {
+            if !query.isEmpty && query != sharedAppliedQuery {
+                ProgressView("Searching the Shared Catalogue")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visible.isEmpty {
                 ContentUnavailableView(
                     query.isEmpty ? "No Shared Recipes Cached" : "No Matching Shared Recipes",
                     systemImage: "books.vertical",
@@ -650,6 +660,17 @@ struct MacImporterView: View {
         let recipe = entry.recipe
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                if let photo = recipe.imageURL.flatMap(URL.init(string:)) {
+                    AsyncImage(url: photo) { image in
+                        image.resizable().scaledToFit()
+                    } placeholder: {
+                        Color.secondary.opacity(0.08)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 210)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .accessibilityLabel("Recipe photo")
+                }
                 Text(recipe.title).font(.title2.weight(.semibold))
                 if let source = recipe.sourceName, !source.isEmpty { Text(source).foregroundStyle(.secondary) }
                 if let total = entry.totalTime, !total.isEmpty { Text("Total Time: \(total)").font(.caption) }
