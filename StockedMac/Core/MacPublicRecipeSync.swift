@@ -13,6 +13,14 @@ final class MacPublicRecipeSync {
     private(set) var pagesLoaded = 0
     private(set) var rejectedCount = 0
     private(set) var catalogueRecipes: [MacApprovedCatalogueRecipe] = []
+    /// Cheap observation trigger for consumers with their own search/display index.
+    private(set) var catalogueGeneration = 0
+    private struct VisibleKey: Equatable {
+        let committed: Bool
+        let revision: String?
+        let count: Int
+    }
+    @ObservationIgnored private var visibleKey: VisibleKey?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private var restoreTask: Task<MacApprovedCatalogueCache?, Never>?
@@ -66,7 +74,14 @@ final class MacPublicRecipeSync {
 
     private func showSnapshot() {
         let rows = cache.committed?.rows ?? cache.pending?.rows ?? [:]
-        catalogueRecipes = rows.values.sorted { $0.catalogueID < $1.catalogueID }
+        let key = VisibleKey(committed: cache.committed != nil,
+                             revision: cache.committed?.revision ?? cache.pending?.revision,
+                             count: rows.count)
+        if key != visibleKey {
+            visibleKey = key
+            catalogueRecipes = rows.values.sorted { $0.catalogueID < $1.catalogueID }
+            catalogueGeneration &+= 1
+        }
         lastCompleteCount = cache.committed?.rows.count
         lastCompletedAt = cache.committed?.finishedAt
         if cache.pending == nil, cache.committed != nil {
