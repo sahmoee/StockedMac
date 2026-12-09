@@ -132,151 +132,192 @@ struct MacImporterView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            List {
-                Section("Recipe Importer") {
-                    ForEach(Step.allCases) { item in
-                        Button {
-                            step = item
-                        } label: {
-                            HStack {
-                                Label(item.rawValue, systemImage: item.icon)
-                                Spacer()
-                                Text("\(count(item))").monospacedDigit().foregroundStyle(.secondary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(step == item ? .isSelected : [])
-                        .listRowBackground(step == item ? Color.accentColor.opacity(0.13) : Color.clear)
-                    }
-                }
-                if step == .sites, !sites.isEmpty {
-                    Section("Your Sites") {
-                        Picker("Site Cuisine", selection: $siteCuisineID) {
-                            Text("All Cuisines").tag(String?.none)
-                            ForEach(availableSiteCuisines) { cuisine in
-                                Text(cuisine.name).tag(Optional(cuisine.id))
-                            }
-                        }.disabled(availableSiteCuisines.isEmpty)
-                         .accessibilityIdentifier("importer-site-cuisine")
-                        ForEach(visibleSites) { site in
-                            Button {
-                                selectSite(site.id)
-                            } label: {
-                                HStack {
-                                    Label(site.name, systemImage: "globe")
-                                    Spacer()
-                                    if let saved = harvest.cacheSummary(for: site.id) {
-                                        Text("\(saved.resultCount)").monospacedDigit().foregroundStyle(.secondary)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(site.id == siteID ? .isSelected : [])
-                            .listRowBackground(site.id == siteID ? Color.accentColor.opacity(0.08) : Color.clear)
-                            .contextMenu {
-                                Button("Remove from My Sites") { removeSite(site.id) }
-                            }
-                        }
-                    }
+        catalogueWorkspace
+            .sheet(item: $detail) { recipeDetails($0) }
+            .sheet(isPresented: $showHousehold) { householdSheet }
+            .macThemedSurface()
+    }
+
+    private var catalogueWorkspace: some View {
+        siteWorkspace
+            .sheet(isPresented: $showPortable) { MacRecipeInterchangeView(isExportOnly: true).macThemedSurface() }
+            .sheet(item: $sharedDetail) { entry in sharedRecipeDetails(entry) }
+            .task(id: sharedSearchRevision) { await updateSharedSearch() }
+    }
+
+    private var siteWorkspace: some View {
+        NavigationSplitView { importerSidebar } detail: { workspaceDetail }
+            .navigationSplitViewStyle(.prominentDetail)
+            .navigationTitle("Stocked Recipe Importer")
+            .onChange(of: availableSiteCuisines.map(\.id)) { _, cuisines in
+                if let siteCuisineID, !cuisines.contains(siteCuisineID) { self.siteCuisineID = nil }
+            }
+            .task(id: visibleSites.map(\.id)) { selectAvailableSite() }
+            .onChange(of: harvest.discoveryReport?.finishedAt) { _, _ in
+                if let latest = harvest.discoveryReport, latest.sourceID == siteID {
+                    report = harvest.cachedReport(for: latest.sourceID) ?? latest
                 }
             }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 300)
-            .safeAreaInset(edge: .bottom) {
-                Button {
-                    showSiteSheet = true
-                } label: {
-                    Label("Add Recipe Sites", systemImage: "plus")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(12)
-                .buttonStyle(.borderless)
-                .keyboardShortcut("n", modifiers: .command)
-                .accessibilityIdentifier("importer-add-sites")
+            .onChange(of: harvest.isDiscovering) { _, busy in if !busy { reloadReport() } }
+            .sheet(isPresented: $showSiteSheet) {
+                sitesSheet.fileImporter(
+                    isPresented: $openSiteFile, allowedContentTypes: [.plainText, .commaSeparatedText],
+                    allowsMultipleSelection: false, onCompletion: readList
+                )
             }
-        } detail: {
-            VStack(alignment: .leading, spacing: 0) {
-                header
-                Divider()
-                switch step {
-                case .sites: sitePage
-                case .search: searchPage
-                case .queue: queuePage
-                case .imported: importedPage
-                case .shared: sharedCataloguePage
-                }
-                Divider()
-                statusFooter
+    }
+
+    private var importerSidebar: some View {
+        List {
+            Section("Recipe Importer") {
+                ForEach(Step.allCases) { item in stepRow(item) }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .macDesignVariantCanvas()
-        }
-        .navigationSplitViewStyle(.prominentDetail)
-        .navigationTitle("Stocked Recipe Importer")
-        .onChange(of: availableSiteCuisines.map(\.id)) { _, cuisines in
-            if let siteCuisineID, !cuisines.contains(siteCuisineID) { self.siteCuisineID = nil }
-        }
-        .task(id: visibleSites.map(\.id)) { selectAvailableSite() }
-        .onChange(of: harvest.discoveryReport?.finishedAt) { _, _ in
-            if let latest = harvest.discoveryReport, latest.sourceID == siteID {
-                report = harvest.cachedReport(for: latest.sourceID) ?? latest
+            if step == .sites, !sites.isEmpty {
+                Section("Your Sites") {
+                    siteCuisinePicker
+                    ForEach(visibleSites) { site in siteRow(site) }
+                }
             }
         }
-        .onChange(of: harvest.isDiscovering) { _, busy in if !busy { reloadReport() } }
-        .sheet(isPresented: $showSiteSheet) {
-            sitesSheet.fileImporter(isPresented: $openSiteFile, allowedContentTypes: [.plainText, .commaSeparatedText], allowsMultipleSelection: false, onCompletion: readList)
+        .listStyle(.sidebar)
+        .navigationSplitViewColumnWidth(min: 205, ideal: 235, max: 300)
+        .safeAreaInset(edge: .bottom) { addSitesButton }
+    }
+
+    private func stepRow(_ item: Step) -> some View {
+        Button {
+            step = item
+        } label: {
+            HStack {
+                Label(item.rawValue, systemImage: item.icon)
+                Spacer()
+                Text("\(count(item))").monospacedDigit().foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
         }
-        .sheet(isPresented: $showPortable) { MacRecipeInterchangeView(isExportOnly: true).macThemedSurface() }
-        .sheet(item: $sharedDetail) { entry in sharedRecipeDetails(entry) }
-        .task(id: SharedSearchRevision(query: sharedQuery,
-                                       generation: sharedCatalogue.catalogueGeneration,
-                                       active: step == .shared)) {
-            guard step == .shared else { return }
-            let query = sharedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if query.isEmpty {
-                sharedMatches = []
-                sharedAppliedQuery = ""
-                sharedVisibleLimit = 80
-                return
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(step == item ? .isSelected : [])
+        .listRowBackground(step == item ? Color.accentColor.opacity(0.13) : Color.clear)
+    }
+
+    private var siteCuisinePicker: some View {
+        Picker("Site Cuisine", selection: $siteCuisineID) {
+            Text("All Cuisines").tag(String?.none)
+            ForEach(availableSiteCuisines) { cuisine in
+                Text(cuisine.name).tag(Optional(cuisine.id))
             }
-            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
-            let snapshot = sharedCatalogue.catalogueRecipes
-            let filtering = Task.detached(priority: .utility) {
-                var result: [MacApprovedCatalogueRecipe] = []
-                for value in snapshot {
-                    guard !Task.isCancelled else { return [] }
-                    let recipe = value.recipe
-                    if recipe.title.localizedCaseInsensitiveContains(query)
-                        || (recipe.sourceName?.localizedCaseInsensitiveContains(query) ?? false)
-                        || recipe.cuisine.localizedCaseInsensitiveContains(query)
-                        || recipe.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
-                        || recipe.ingredients.contains(where: { $0.name.localizedCaseInsensitiveContains(query) }) {
-                        result.append(value)
-                    }
+        }.disabled(availableSiteCuisines.isEmpty)
+         .accessibilityIdentifier("importer-site-cuisine")
+    }
+
+    private func siteRow(_ site: SourceProfile) -> some View {
+        Button {
+            selectSite(site.id)
+        } label: {
+            HStack {
+                Label(site.name, systemImage: "globe")
+                Spacer()
+                if let saved = harvest.cacheSummary(for: site.id) {
+                    Text("\(saved.resultCount)").monospacedDigit().foregroundStyle(.secondary)
                 }
-                return result
             }
-            let filtered = await withTaskCancellationHandler {
-                await filtering.value
-            } onCancel: {
-                filtering.cancel()
-            }
-            guard !Task.isCancelled else { return }
-            sharedMatches = filtered
-            sharedAppliedQuery = query
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(site.id == siteID ? .isSelected : [])
+        .listRowBackground(site.id == siteID ? Color.accentColor.opacity(0.08) : Color.clear)
+        .contextMenu {
+            Button("Remove from My Sites") { removeSite(site.id) }
+        }
+    }
+
+    private var addSitesButton: some View {
+        Button {
+            showSiteSheet = true
+        } label: {
+            Label("Add Recipe Sites", systemImage: "plus")
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(12)
+        .buttonStyle(.borderless)
+        .keyboardShortcut("n", modifiers: .command)
+        .accessibilityIdentifier("importer-add-sites")
+    }
+
+    private var workspaceDetail: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider()
+            selectedPage
+            Divider()
+            statusFooter
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .macDesignVariantCanvas()
+    }
+
+    @ViewBuilder private var selectedPage: some View {
+        switch step {
+        case .sites: sitePage
+        case .search: searchPage
+        case .queue: queuePage
+        case .imported: importedPage
+        case .shared: sharedCataloguePage
+        }
+    }
+
+    private var householdSheet: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            Button("Done") { showHousehold = false }.keyboardShortcut(.cancelAction).padding()
+            MacHouseholdView()
+        }.frame(minWidth: 630, minHeight: 510).macThemedSurface()
+    }
+
+    private var sharedSearchRevision: SharedSearchRevision {
+        .init(query: sharedQuery, generation: sharedCatalogue.catalogueGeneration, active: step == .shared)
+    }
+
+    private func updateSharedSearch() async {
+        guard step == .shared else { return }
+        let query = sharedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty {
+            sharedMatches = []
+            sharedAppliedQuery = ""
             sharedVisibleLimit = 80
+            return
         }
-        .sheet(item: $detail) { recipeDetails($0) }
-        .sheet(isPresented: $showHousehold) {
-            VStack(alignment: .trailing, spacing: 0) {
-                Button("Done") { showHousehold = false }.keyboardShortcut(.cancelAction).padding()
-                MacHouseholdView()
-            }.frame(minWidth: 630, minHeight: 510).macThemedSurface()
+        do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+        let snapshot = sharedCatalogue.catalogueRecipes
+        let filtering = Task.detached(priority: .utility) { () -> [MacApprovedCatalogueRecipe] in
+            Self.matchingCatalogueRecipes(snapshot, query: query)
         }
-        .macThemedSurface()
+        let filtered = await withTaskCancellationHandler {
+            await filtering.value
+        } onCancel: {
+            filtering.cancel()
+        }
+        guard !Task.isCancelled else { return }
+        sharedMatches = filtered
+        sharedAppliedQuery = query
+        sharedVisibleLimit = 80
+    }
+
+    nonisolated private static func matchingCatalogueRecipes(
+        _ snapshot: [MacApprovedCatalogueRecipe], query: String
+    ) -> [MacApprovedCatalogueRecipe] {
+        var result: [MacApprovedCatalogueRecipe] = []
+        for value in snapshot {
+            guard !Task.isCancelled else { return [] }
+            let recipe = value.recipe
+            if recipe.title.localizedCaseInsensitiveContains(query)
+                || (recipe.sourceName?.localizedCaseInsensitiveContains(query) ?? false)
+                || recipe.cuisine.localizedCaseInsensitiveContains(query)
+                || recipe.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+                || recipe.ingredients.contains(where: { $0.name.localizedCaseInsensitiveContains(query) }) {
+                result.append(value)
+            }
+        }
+        return result
     }
 
     private func readList(_ result: Result<[URL], Error>) {
