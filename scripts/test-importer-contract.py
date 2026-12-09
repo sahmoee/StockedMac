@@ -77,9 +77,11 @@ assert 'kSecAttrSynchronizable as String: false' in transport
 assert 'completionHandler(nil)' in transport and '"harvest/managed-approved-cache"' in transport
 assert 'recipe.removeValue(forKey: "image")' in transport
 assert 'receipt["stored"] as? Int == 1' in transport and 'receipt["photoDigest"] as? String == digest' in transport
-assert 'importerBatchApproval = (selected, batch.host, rights)' in model
+assert 'importerBatchApproval = verifiedRights.map { (selected, batch.host, $0) }' in model
 assert 'saveImporterReview(draft.id, reason: reason)' in model and 'persistImporterLinkFailures()' in model
-assert 'Button("Import & Share…"' in view and 'Import Next Batch' not in view
+assert 'Button("Import Recipes"' in view and "harvest.importForReviewBatch()" in view
+assert "batchApprovalSheet" not in view and 'Link("View Original Recipe"' in view
+assert "startImporterBatch(verifiedRights: nil)" in model
 assert 'guard let image = recipe["imageURL"] as? String' in transport
 assert 'approval.urls.contains(outcome.url)' in model and '!detail.wasUpdate' in model
 assert 'importSettings.useWorkerFallback = false' in model

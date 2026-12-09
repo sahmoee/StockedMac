@@ -624,10 +624,21 @@ final class HarvestModel {
 
     var importerShareBatchHost: String? { nextImporterSiteBatch()?.host }
 
+    /// Importing for review retains the source and does not authorize public use.
+    @discardableResult
+    func importForReviewBatch() -> Bool {
+        startImporterBatch(verifiedRights: nil)
+    }
+
     func importAndShareBatch(rightsReference: String, rightsConfirmed: Bool) -> Bool {
         let rights = rightsReference.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isImporterWorkspace, !isAutopilotRunning, rightsConfirmed,
-              !rights.isEmpty, rights.utf8.count <= 512, !rights.contains(where: \.isNewline),
+        guard rightsConfirmed, !rights.isEmpty, rights.utf8.count <= 512,
+              !rights.contains(where: \.isNewline) else { return false }
+        return startImporterBatch(verifiedRights: rights)
+    }
+
+    private func startImporterBatch(verifiedRights: String?) -> Bool {
+        guard isImporterWorkspace, !isAutopilotRunning, !isImporting, !isBulkVerifying,
               let batch = nextImporterSiteBatch() else { return false }
         do {
             try loadImporterShares()
@@ -637,7 +648,7 @@ final class HarvestModel {
             return false
         }
         let selected = Set(batch.urls)
-        importerBatchApproval = (selected, batch.host, rights)
+        importerBatchApproval = verifiedRights.map { (selected, batch.host, $0) }
         importText = parsedImportURLs().filter { !selected.contains($0) }.joined(separator: "\n")
         persistImportQueue()
         beginImport(batch.urls)
@@ -646,7 +657,7 @@ final class HarvestModel {
 
     func importURLs(skipVerify: Bool = false) {
         guard !isImporterWorkspace else {
-            errorMessage = "Use Import & Share and confirm rights for the next source batch."
+            if !importForReviewBatch() { errorMessage = "No public recipe links are ready to import." }
             return
         }
         // "Verify before import" runs the queue through the page detector first, so a
@@ -1074,7 +1085,8 @@ final class HarvestModel {
                 } else {
                     let reason = detail.wasUpdate ? "An existing recipe changed. Review the new content and its permission."
                         : !detail.duplicateTitles.isEmpty ? "This looks like a duplicate. Check the recipe and its original source."
-                        : "The source, image or recipe content could not be verified."
+                        : draft.exportProblems.isEmpty ? "Imported with source credit. Not published to the shared catalogue."
+                        : "Imported for review. Check the source, photo, or missing recipe details."
                     saveImporterReview(draft.id, reason: reason)
                     message = "Needs review: \(draft.title)"
                 }

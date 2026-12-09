@@ -48,7 +48,7 @@ enum HarvestCloudSync {
 }
 
 @MainActor final class Harness {
-    typealias ImporterPublisher = @MainActor (RecipeDraft, String) async throws -> Void
+    typealias ImporterPublisher = @MainActor (RecipeDraft, String, Data) async throws -> Void
     var importerShares: [UUID: ImporterShare] = [:]
     var importerSharesLoaded = false
     var importerPublisher: ImporterPublisher?
@@ -58,6 +58,8 @@ enum HarvestCloudSync {
     let importerSharesURL: URL
     let isImporterWorkspace = true
     var isAutopilotRunning = false
+    var isImporting = false
+    var isBulkVerifying = false
     var importerBatchApproval: (urls: Set<String>, host: String, rights: String)?
     var errorMessage: String?
     var importText = ""
@@ -105,7 +107,8 @@ enum HarvestCloudSync {
         try second.load()
         precondition(second.importerShares[recipe.id]?.rightsReference == rights)
         var attempts = 0
-        second.importerPublisher = { draft, reference in
+        second.importerPublisher = { draft, reference, photo in
+            precondition(!photo.isEmpty)
             precondition(draft.id == recipe.id && reference == rights)
             attempts += 1
             throw URLError(.cannotConnectToHost)
@@ -119,7 +122,8 @@ enum HarvestCloudSync {
         await second.waitForRetry()
         precondition(attempts == 1 && second.importerShares[recipe.id]?.reviewReason?.contains("changed") == true)
 
-        second.importerPublisher = { draft, reference in
+        second.importerPublisher = { draft, reference, photo in
+            precondition(!photo.isEmpty)
             attempts += 1
             precondition(draft.id == recipe.id && reference == rights)
         }
@@ -130,7 +134,7 @@ enum HarvestCloudSync {
         let third = Harness(file, [recipe])
         try third.load()
         precondition(third.importerShares[recipe.id]?.sharedAt != nil)
-        third.importerPublisher = { _, _ in preconditionFailure("Published twice") }
+        third.importerPublisher = { _, _, _ in preconditionFailure("Published twice") }
         third.retryImporterShares()
         await third.waitForRetry()
 
@@ -159,7 +163,14 @@ enum HarvestCloudSync {
         precondition(third.importAndShareBatch(rightsReference: rights, rightsConfirmed: true))
         precondition(third.importStarts == 2)
         precondition(third.importerBatchApproval?.urls == Set(third.queue.prefix(2)))
-        print("5 batch cases passed: mixed sites, private URL, missing reference, lack of consent, exact next batch")
+        let approvalCount = third.importerShares.count
+        precondition(third.importForReviewBatch())
+        precondition(third.importerBatchApproval == nil)
+        precondition(third.importerShares.count == approvalCount)
+        precondition(third.importText == third.queue[2])
+        third.isImporting = true
+        precondition(!third.importForReviewBatch())
+        print("7 batch cases passed; local import never sets a publish approval and won't interrupt a running batch")
 
         let withoutPhoto = RecipeDraft(id: UUID(), title: "Text only", source: recipe.source, image: nil)
         let badPhoto = RecipeDraft(id: UUID(), title: "Unsafe image", source: recipe.source,
@@ -173,7 +184,7 @@ enum HarvestCloudSync {
         precondition(textOnly.importerShares[marketingCard.id] == nil)
         precondition(textOnly.importerShares[withoutPhoto.id] == nil)
         precondition(textOnly.importerShares[badPhoto.id] == nil)
-        textOnly.importerPublisher = { _, _ in preconditionFailure("Photo gate was bypassed") }
+        textOnly.importerPublisher = { _, _, _ in preconditionFailure("Photo gate was bypassed") }
         textOnly.retryImporterShares()
         await textOnly.waitForRetry()
         print("3 photo cases passed: missing, unsafe and placeholder images cannot be published")
