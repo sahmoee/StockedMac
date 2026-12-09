@@ -3,9 +3,10 @@
 harvest-recipes.py — Batch recipe URL harvester for Stocked Mac.
 
 Reads source definitions from default-sources.json (auto-located relative to
-this script), fetches each source's sitemaps, filters the results down to URLs
-that match the source's recipeURLPatterns, and writes them to a plain-text
-file suitable for pasting into Stocked Mac's import box.
+this script), fetches each source's sitemaps, verifies page-level Recipe JSON-LD rather than treating sitemap listings as
+recipes, and writes queue candidates to a plain-text file for Stocked Mac.
+This tool never imports or publishes; Stocked still reviews each candidate,
+its contents, actual photo and redistribution permissions.
 
 Features
 --------
@@ -16,7 +17,8 @@ Features
 - Graceful Ctrl-C: saves a checkpoint on interrupt so the next run resumes.
 - Checkpoint resume: already-harvested sources are skipped on restart.
 - Per-source daily-request-limit guard (no more than N HTTP requests per run).
-- Gzip sitemap support and browser-compatible request headers.
+- Bounded gzip-aware downloads with a declared StockedBot user agent.
+- Only configured publisher hosts; HTTPS, robots checks and no redirects.
 - Automatically quarantines sources returning 401/402/403/429/451 in a local
   harvest-source-health.json file, without rewriting the shipped source catalog.
 - Dry-run mode: prints what would be fetched without making any network calls.
@@ -50,6 +52,14 @@ Usage
 
 import argparse
 import gzip
+import http.client
+import io
+import ipaddress
+import socket
+import ssl
+from html.parser import HTMLParser
+from urllib.parse import urlsplit, urlunsplit
+from urllib.robotparser import RobotFileParser
 import json
 import os
 import sys
@@ -82,11 +92,13 @@ SITEMAP_NS = {
     "news": "http://www.google.com/schemas/sitemap-news/0.9",
 }
 
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/605.1.15 (KHTML, like Gecko) "
-    "Stocked/1.0 +https://stocked.app/bot"
-)
+USER_AGENT = "StockedBot/1.0"
+MAX_BYTES = 2 * 1024 * 1024
+MAX_ROBOTS = 128 * 1024
+SOURCE_SECONDS = 90
+RUN_SECONDS = 300
+MAX_REQUESTS_PER_SOURCE = 150
+CHECKPOINT_FORMAT = "verified-recipe-v1"
 
 # ---------------------------------------------------------------------------
 # Interrupt handler — set when Ctrl-C is pressed
@@ -109,28 +121,281 @@ signal.signal(signal.SIGINT, _handle_sigint)
 # HTTP helpers
 # ---------------------------------------------------------------------------
 
-def _fetch(url: str, timeout: int = 20) -> bytes:
-    """Download *url* and return the raw bytes. Raises urllib.error.URLError on failure."""
-    req = urllib.request.Request(url, headers={
-        "User-Agent": USER_AGENT,
-        "Accept": "application/xml,text/xml,text/html;q=0.9,*/*;q=0.1",
-        "Accept-Encoding": "gzip",
-        "Accept-Language": "en-US,en;q=0.9",
-    })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read()
-        if resp.headers.get("Content-Encoding", "").lower() == "gzip" or data[:2] == b"\x1f\x8b":
-            return gzip.decompress(data)
-        return data
+class PublicHTTPS(http.client.HTTPSConnection):
+    """Use the checked numeric address, retaining TLS validation of the real host."""
+    def __init__(self, host, address, timeout):
+        super().__init__(host, timeout=timeout, context=ssl.create_default_context())
+        self.address = address
+        self.deadline = time.monotonic() + timeout
+
+    def connect(self):
+        raw = socket.create_connection((self.address, 443), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+            raw.close()
+            raise
 
 
-def _fetch_xml(url: str, timeout: int = 20) -> ET.Element:
-    """Fetch *url* and parse as XML. Raises ValueError on parse errors."""
-    data = _fetch(url, timeout=timeout)
+def _public_address(host):
+    results = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    addresses = [row[4][0] for row in results]
+    parsed = [ipaddress.ip_address(a) for a in addresses]
+    if not parsed or any(not a.is_global or a.is_multicast or a.is_reserved or a.is_private
+                         or a.is_loopback or a.is_link_local or a.is_unspecified for a in parsed):
+        raise ValueError("publisher DNS is not exclusively public")
+    return addresses[0]
+
+
+def _url_on_hosts(value, hosts):
+    if not isinstance(value, str) or len(value) > 2048 or any(ord(c) <= 32 for c in value):
+        return None
     try:
-        return ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise ValueError(f"XML parse error for {url}: {exc}") from exc
+        u = urlsplit(value)
+        if (u.scheme != "https" or u.hostname not in hosts or u.port not in (None, 443)
+                or u.username is not None or u.password is not None or "\\" in value
+                or u.query or u.fragment or not u.hostname):
+            return None
+        if not u.path.startswith("/") and u.path:
+            return None
+        return urlunsplit(("https", u.hostname, u.path or "/", "", ""))
+    except ValueError:
+        return None
+
+
+class SourceReader:
+    """Per run, a bounded and paced HTTP session for one configured publisher."""
+    def __init__(self, source, run_deadline=float("inf")):
+        hosts = {str(h).lower() for h in source.get("domains", []) if isinstance(h, str)}
+        try:
+            home = urlsplit(source.get("baseURL", "")).hostname
+            if home:
+                hosts.add(home)
+        except ValueError:
+            pass
+        self.hosts = hosts | {("www." + h if not h.startswith("www.") else h[4:]) for h in hosts}
+        self.delay = min(20, max(1, float(source.get("minimumDelaySeconds", 1))))
+        self.remaining = max(0, min(MAX_REQUESTS_PER_SOURCE, int(source.get("dailyRequestLimit", 100))))
+        self.deadline = min(run_deadline, time.monotonic() + SOURCE_SECONDS)
+        self.last_request = {}
+        self.robots = {}
+        self.seen_maps = set()
+        self.verified = {}
+        self.candidates = []
+
+    def normalize(self, url):
+        return _url_on_hosts(url, self.hosts)
+
+    @property
+    def available(self):
+        return not _interrupted and self.remaining > 0 and time.monotonic() < self.deadline
+
+    def _request(self, url, cap):
+        url = self.normalize(url)
+        if not url or not self.available:
+            raise ValueError("unsupported URL or publisher budget reached")
+        u = urlsplit(url)
+        rules = self.robots.get(u.hostname)
+        publisher_delay = rules.crawl_delay("StockedBot") if rules else None
+        publisher_rate = rules.request_rate("StockedBot") if rules else None
+        rate_delay = publisher_rate.seconds / publisher_rate.requests if publisher_rate and publisher_rate.requests else 0
+        delay = max(self.delay, publisher_delay or 0, rate_delay)
+        wait = max(0, self.last_request.get(u.hostname, 0) + delay - time.monotonic())
+        if time.monotonic() + wait >= self.deadline:
+            raise ValueError("publisher pacing exceeds this run")
+        if wait:
+            time.sleep(wait)
+        self.remaining -= 1
+        self.last_request[u.hostname] = time.monotonic()
+        connection = PublicHTTPS(u.hostname, _public_address(u.hostname),
+                                 max(0.1, min(12, self.deadline - time.monotonic())))
+        try:
+            connection.request("GET", u.path, headers={"User-Agent": USER_AGENT,
+                    "Accept": "text/html,application/xml,text/xml,text/plain", "Accept-Encoding": "gzip"})
+            with connection.getresponse() as response:
+                if response.status in {401, 402, 403, 429, 451}:
+                    raise SourceAccessLimited(url, response.status)
+                # No redirects (including robots) and no alternate access paths.
+                if response.status != 200:
+                    raise urllib.error.HTTPError(url, response.status, "publisher response", None, None)
+                data = bytearray()
+                while True:
+                    if time.monotonic() >= min(self.deadline, connection.deadline):
+                        raise TimeoutError("publisher response timed out")
+                    chunk = response.read1(min(65536, cap + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data += chunk
+                    if len(data) > cap:
+                        raise ValueError("publisher response exceeds its size limit")
+                if response.getheader("Content-Encoding", "").lower() == "gzip" or data[:2] == b"\x1f\x8b":
+                    with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+                        data = stream.read(cap + 1)
+                    if len(data) > cap:
+                        raise ValueError("expanded publisher response exceeds its size limit")
+                return bytes(data), response.getheader("Content-Type", "").lower()
+        finally:
+            connection.close()
+
+    def allowed(self, url):
+        host = urlsplit(url).hostname
+        if host not in self.robots:
+            parser = RobotFileParser()
+            try:
+                data, _ = self._request("https://" + host + "/robots.txt", MAX_ROBOTS)
+                if b"<html" in data[:256].lower():
+                    self.robots[host] = None
+                    return False
+                parser.parse(data.decode("utf-8-sig").splitlines())
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (404, 410):
+                    self.robots[host] = None
+                    return False
+                parser.parse([])
+            except (ValueError, OSError, http.client.HTTPException):
+                self.robots[host] = None
+                return False
+            self.robots[host] = parser
+        rules = self.robots[host]
+        return bool(rules and rules.can_fetch("StockedBot", url))
+
+    def fetch(self, url):
+        url = self.normalize(url)
+        if not url or not self.allowed(url):
+            raise ValueError("publisher or path is not approved by robots policy")
+        return self._request(url, MAX_BYTES)
+
+
+class RecipeScripts(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.active = False
+        self.chunks = []
+        self.scripts = []
+        self.canonical = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "link" and "canonical" in (values.get("rel") or "").lower().split():
+            self.canonical.append(values.get("href"))
+        if tag == "script":
+            self.active = (values.get("type") or "").lower().strip() == "application/ld+json"
+            self.chunks = []
+
+    def handle_data(self, data):
+        if self.active:
+            self.chunks.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self.active:
+            self.active = False
+            self.scripts.append("".join(self.chunks))
+
+
+def _types(node):
+    value = node.get("@type", [])
+    values = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    return {v.removeprefix("https://schema.org/").removeprefix("http://schema.org/")
+            for v in values if isinstance(v, str)}
+
+
+def _matching_url(value, current):
+    if isinstance(value, dict):
+        value = value.get("@id") or value.get("url")
+    if not isinstance(value, str):
+        return False
+    if value.startswith("#"):
+        return True  # explicit same-page node
+    candidate = _url_on_hosts(value.split("#", 1)[0], {urlsplit(current).hostname})
+    return bool(candidate and candidate.rstrip("/") == current.rstrip("/"))
+
+
+def _has_step(value, depth=0):
+    if depth > 4:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list):
+        return any(_has_step(v, depth + 1) for v in value)
+    if isinstance(value, dict):
+        if "HowToStep" in _types(value):
+            return _has_step(value.get("text"), depth + 1)
+        if "HowToSection" in _types(value):
+            return _has_step(value.get("itemListElement"), depth + 1)
+    return False
+
+
+def _has_photo_hint(value, depth=0):
+    if depth > 3:
+        return False
+    if isinstance(value, list):
+        return any(_has_photo_hint(v, depth + 1) for v in value)
+    if isinstance(value, dict):
+        return _has_photo_hint(value.get("contentUrl") or value.get("url"), depth + 1)
+    if not isinstance(value, str) or len(value) > 2048:
+        return False
+    try:
+        u = urlsplit(value)
+        return (u.scheme == "https" and bool(u.hostname) and "." in u.hostname
+                and u.username is None and u.password is None)
+    except ValueError:
+        return False
+
+
+def page_is_recipe(data, url):
+    """Accept page-level Recipe objects, never cards hidden inside a list."""
+    if len(data) > MAX_BYTES:
+        return False
+    parser = RecipeScripts()
+    parser.feed(data.decode("utf-8", errors="replace"))
+    if parser.canonical and not all(_matching_url(v, url) for v in parser.canonical):
+        return False
+    nodes = []
+    top_level = []
+    for block in parser.scripts[:32]:
+        try:
+            parsed = json.loads(block)
+        except (ValueError, RecursionError):
+            continue
+        entries = parsed if isinstance(parsed, list) else [parsed]
+        for entry in entries[:200]:
+            if not isinstance(entry, dict):
+                continue
+            nodes.append(entry)
+            top_level.append(entry)
+            graph = entry.get("@graph")
+            if isinstance(graph, list):
+                nodes.extend(v for v in graph[:200] if isinstance(v, dict))
+
+    if any(_types(n) & {"CollectionPage", "ItemList", "SearchResultsPage"} for n in nodes):
+        return False
+    webpage_entities = [n["mainEntity"] for n in nodes
+                        if "WebPage" in _types(n) and "mainEntity" in n]
+    direct = [v for v in webpage_entities if isinstance(v, dict) and "Recipe" in _types(v)]
+    references = [v.get("@id", "") if isinstance(v, dict) else v for v in webpage_entities]
+    for n in nodes + direct:
+        if "Recipe" not in _types(n) or not isinstance(n.get("name"), str) or not n["name"].strip():
+            continue
+        ingredients = n.get("recipeIngredient")
+        if not isinstance(ingredients, list) or not any(isinstance(v, str) and v.strip() for v in ingredients):
+            continue
+        if not _has_step(n.get("recipeInstructions")) or not _has_photo_hint(n.get("image")):
+            continue
+        hints = [n[k] for k in ("url", "@id", "mainEntityOfPage") if n.get(k)]
+        if hints and not all(_matching_url(v, url) for v in hints):
+            continue
+        if n in direct or (n.get("@id") and n["@id"] in references) or hints:
+            return True
+    # A single top-level Recipe on the original canonical page is common.
+    recipes = [n for n in nodes if "Recipe" in _types(n)]
+    if len(recipes) == 1 and recipes[0] in top_level and not webpage_entities:
+        n = recipes[0]
+        return (not any(n.get(k) for k in ("url", "@id", "mainEntityOfPage"))
+                and isinstance(n.get("name"), str) and bool(n["name"].strip())
+                and isinstance(n.get("recipeIngredient"), list)
+                and any(isinstance(i, str) and i.strip() for i in n["recipeIngredient"])
+                and _has_step(n.get("recipeInstructions")) and _has_photo_hint(n.get("image")))
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -159,79 +424,42 @@ def _extract_locs(root: ET.Element) -> list:
     return locs
 
 
-def harvest_sitemap(
-    sitemap_url: str,
-    recipe_patterns: list,
-    excluded_patterns: list,
-    delay: float,
-    request_budget: list,  # [remaining] — mutated in-place
-    limit: int,
-    verbose: bool,
-    dry_run: bool,
-) -> list:
-    """
-    Recursively walk a sitemap or sitemap index and return matching recipe URLs.
-
-    *request_budget* is a single-element list so this function can decrement
-    the caller's counter across recursion without returning it.
-    """
-    if request_budget[0] <= 0:
+def harvest_sitemap(reader, sitemap_url, include, exclude, limit, verbose, depth=0):
+    """Follow only configured publisher sitemap paths, within one shared budget."""
+    sitemap_url = reader.normalize(sitemap_url)
+    if not sitemap_url or sitemap_url in reader.seen_maps or depth > 6 or not reader.available:
         return []
-
-    if dry_run:
-        print(f"  [dry-run] would fetch sitemap: {sitemap_url}")
-        return []
-
+    reader.seen_maps.add(sitemap_url)
     if verbose:
-        print(f"  Fetching sitemap: {sitemap_url}", flush=True)
-
-    request_budget[0] -= 1
+        print(f"  Checking sitemap: {sitemap_url}", file=sys.stderr)
     try:
-        root = _fetch_xml(sitemap_url)
-    except urllib.error.HTTPError as exc:
-        if exc.code in {401, 402, 403, 429, 451}:
-            raise SourceAccessLimited(sitemap_url, exc.code) from exc
-        print(f"  [warn] Could not fetch {sitemap_url}: HTTP {exc.code}", file=sys.stderr)
+        data, _ = reader.fetch(sitemap_url)
+        # Sitemaps do not need entity declarations or external resources.
+        if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+            return []
+        root = ET.fromstring(data)
+    except (OSError, ValueError, ET.ParseError, http.client.HTTPException):
         return []
-    except (urllib.error.URLError, ValueError, OSError) as exc:
-        print(f"  [warn] Could not fetch {sitemap_url}: {exc}", file=sys.stderr)
-        return []
-
-    if delay > 0:
-        time.sleep(delay)
-
-    urls: list = []
-
-    if _is_sitemap_index(root):
-        child_sitemaps = _extract_locs(root)
-        if verbose:
-            print(f"  Sitemap index with {len(child_sitemaps)} child sitemaps", flush=True)
-        for child_url in child_sitemaps:
-            if _interrupted or request_budget[0] <= 0:
-                break
-            urls.extend(harvest_sitemap(
-                child_url,
-                recipe_patterns,
-                excluded_patterns,
-                delay,
-                request_budget,
-                limit,
-                verbose,
-                dry_run,
-            ))
-            if len(urls) >= limit:
-                break
-    else:
-        # Regular sitemap
-        all_locs = _extract_locs(root)
-        for loc in all_locs:
-            if len(urls) >= limit:
-                break
-            if not _matches(loc, recipe_patterns, excluded_patterns):
-                continue
-            urls.append(loc)
-
-    return urls
+    found = []
+    for raw in _extract_locs(root):
+        if not reader.available or len(found) >= limit:
+            break
+        url = reader.normalize(raw)
+        if not url:
+            continue
+        if _is_sitemap_index(root):
+            found.extend(harvest_sitemap(reader, url, include, exclude, limit - len(found), verbose, depth + 1))
+        elif _tag(root) == "urlset" and _matches(url, include, exclude) and url not in reader.verified:
+            try:
+                data, kind = reader.fetch(url)
+                verified = ("html" in kind and page_is_recipe(data, url))
+            except (OSError, ValueError, http.client.HTTPException):
+                verified = False
+            reader.verified[url] = verified
+            if verified:
+                reader.candidates.append(url)
+                found.append(url)
+    return found
 
 
 def _matches(url: str, include_patterns: list, exclude_patterns: list) -> bool:
@@ -276,7 +504,7 @@ def save_checkpoint(checkpoint: dict) -> None:
     try:
         with open(CHECKPOINT_FILE, "w") as f:
             json.dump(checkpoint, f, indent=2)
-        print(f"[✓] Checkpoint saved to {CHECKPOINT_FILE}", flush=True)
+        print(f"[✓] Checkpoint saved to {CHECKPOINT_FILE}", file=sys.stderr, flush=True)
     except OSError as exc:
         print(f"[warn] Could not save checkpoint: {exc}", file=sys.stderr)
 
@@ -314,61 +542,26 @@ def filter_sources(sources: list, ids: list, only_enabled: bool) -> list:
 # Harvest one source
 # ---------------------------------------------------------------------------
 
-def harvest_source(source: dict, limit: int, verbose: bool, dry_run: bool) -> list:
-    source_id = source.get("id", "?")
-    name = source.get("name", source_id)
-    sitemap_urls = source.get("sitemapURLs", [])
-    recipe_patterns = source.get("recipeURLPatterns", [])
-    excluded_patterns = source.get("excludedURLPatterns", [])
-    delay = float(source.get("minimumDelaySeconds", 1))
-    daily_limit = int(source.get("dailyRequestLimit", 100))
-
-    if not sitemap_urls:
-        print(f"  [{source_id}] No sitemapURLs defined — skipping.", file=sys.stderr)
-        return []
-
-    print(f"\n→ {name} ({source_id})", flush=True)
-
-    all_urls: list = []
-    request_budget = [daily_limit]
-
-    for sitemap_url in sitemap_urls:
-        if _interrupted or request_budget[0] <= 0:
+def harvest_source(source, limit, verbose, dry_run, run_deadline=float("inf")):
+    reader = SourceReader(source, run_deadline)
+    for raw in source.get("sitemapURLs", []):
+        url = reader.normalize(raw)
+        if not url:
+            continue
+        if dry_run:
+            print(f"  [dry-run] would check publisher policy and sitemap: {url}")
+            continue
+        if not reader.available or len(reader.candidates) >= limit:
             break
         try:
-            found = harvest_sitemap(
-                sitemap_url,
-                recipe_patterns,
-                excluded_patterns,
-                delay,
-                request_budget,
-                limit,
-                verbose,
-                dry_run,
-            )
+            harvest_sitemap(reader, url, source.get("recipeURLPatterns", []),
+                            source.get("excludedURLPatterns", []), limit - len(reader.candidates), verbose)
         except SourceAccessLimited as exc:
             source["discoveryEnabled"] = False
             source["health"] = "paused" if exc.status == 429 else "blocked"
-            source["notes"] = (source.get("notes", "") +
-                f"\nAutomatic discovery disabled by harvest-recipes.py: HTTP {exc.status}.").strip()
-            print(f"  [limited] HTTP {exc.status}; removing {name} from future automatic harvests.", file=sys.stderr)
+            print(f"  [limited] HTTP {exc.status}; paused {source.get('id', 'publisher')}.", file=sys.stderr)
             break
-        all_urls.extend(found)
-        if verbose:
-            print(f"  +{len(found)} URLs (total {len(all_urls)})", flush=True)
-        if len(all_urls) >= limit:
-            break
-
-    # Deduplicate while preserving order
-    seen: set = set()
-    deduped: list = []
-    for url in all_urls:
-        if url not in seen:
-            seen.add(url)
-            deduped.append(url)
-
-    print(f"  Found {len(deduped)} recipe URLs", flush=True)
-    return deduped[:limit]
+    return reader.candidates
 
 
 def load_source_health(sources: list) -> None:
@@ -409,7 +602,7 @@ def write_output(all_urls: dict, output_path: Path, append: bool) -> None:
     with open(output_path, mode) as f:
         if not append:
             f.write(f"# Harvested by harvest-recipes.py — {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
-            f.write("# Paste these URLs into Stocked Mac's import box.\n\n")
+            f.write("# Add these verified candidate URLs to Stocked Mac Queue. Review photo and rights before importing.\n\n")
         for source_id, urls in all_urls.items():
             if urls:
                 f.write(f"## {source_id}\n")
@@ -489,7 +682,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--all",
         action="store_true",
-        help="Include disabled sources (default: skip disabled).",
+        help=argparse.SUPPRESS,
     )
     return p
 
@@ -512,46 +705,56 @@ def main() -> int:
         print(f"\nTotal: {len(sources)} sources")
         return 0
 
+    if args.all and not args.list:
+        parser.error("disabled and access-limited sources cannot be crawled")
+    if args.reset and args.dry_run:
+        parser.error("--reset cannot be combined with a no-write dry run")
     if args.reset:
         clear_checkpoint()
-        print("[✓] Checkpoint cleared.")
+        print("[✓] Checkpoint cleared.", file=sys.stderr)
 
     # Handle checkpoint resume
     checkpoint = load_checkpoint() if args.resume else {"completed": [], "urls": {}}
+    if checkpoint.get("urls") and checkpoint.get("format") != CHECKPOINT_FORMAT:
+        parser.error("old checkpoint contains unverified URLs; start fresh with --reset without --resume")
     already_done = set(checkpoint.get("completed", []))
     all_collected: dict = dict(checkpoint.get("urls", {}))
 
     # Filter to requested sources
-    only_enabled = not args.all
-    work_sources = filter_sources(sources, args.sources, only_enabled)
+    work_sources = filter_sources(sources, args.sources, True)
 
     if args.resume:
         work_sources = [s for s in work_sources if s.get("id") not in already_done]
         if already_done:
-            print(f"[resume] Skipping {len(already_done)} already-completed source(s): {', '.join(sorted(already_done))}")
+            print(f"[resume] Skipping {len(already_done)} already-completed source(s).", file=sys.stderr)
 
     if not work_sources:
         print("No sources to harvest. Use --list to see available sources.")
         return 0
 
-    print(f"Harvesting {len(work_sources)} source(s). Ctrl-C to pause and save checkpoint.\n")
+    print(f"Checking {len(work_sources)} source(s). Ctrl-C to pause and save checkpoint.\n", file=sys.stderr)
 
+    run_deadline = time.monotonic() + RUN_SECONDS
+    attempted = 0
     for source in work_sources:
-        if _interrupted:
+        if _interrupted or time.monotonic() >= run_deadline:
             break
         source_id = source.get("id", "?")
-        urls = harvest_source(source, args.limit, args.verbose, args.dry_run)
+        urls = harvest_source(source, min(500, max(1, args.limit)), args.verbose, args.dry_run, run_deadline)
         all_collected[source_id] = urls
-        already_done.add(source_id)
+        if not _interrupted:
+            already_done.add(source_id)
+            attempted += 1
 
-    if any(not source.get("discoveryEnabled", True) and source.get("health") in {"paused", "blocked"}
+    if not args.dry_run and any(not source.get("discoveryEnabled", True) and source.get("health") in {"paused", "blocked"}
            for source in work_sources):
         persist_source_health(sources)
-        print(f"[✓] Saved access-limited source removals to {HEALTH_FILE.name}.")
+        print(f"[✓] Saved access-limited source removals to {HEALTH_FILE.name}.", file=sys.stderr)
 
     # Save checkpoint if interrupted or explicitly resuming
-    if _interrupted or args.resume:
-        save_checkpoint({"completed": list(already_done), "urls": all_collected})
+    unfinished = _interrupted or attempted < len(work_sources)
+    if not args.dry_run and (unfinished or args.resume):
+        save_checkpoint({"format": CHECKPOINT_FORMAT, "completed": list(already_done), "urls": all_collected})
 
     if not all_collected:
         print("No URLs collected.")
@@ -568,8 +771,8 @@ def main() -> int:
     else:
         write_output(all_collected, args.output, append=False)
 
-    if _interrupted:
-        print("\n[!] Run again with --resume to continue from where you left off.")
+    if unfinished:
+        print("\n[!] Run again with --resume to continue from where you left off.", file=sys.stderr)
         return 1
 
     # Clean up checkpoint on success
@@ -577,7 +780,7 @@ def main() -> int:
         pass  # keep any existing checkpoint untouched
     else:
         clear_checkpoint()
-        print("[✓] All sources complete — checkpoint cleared.")
+        print("[✓] All sources complete — checkpoint cleared.", file=sys.stderr)
 
     return 0
 

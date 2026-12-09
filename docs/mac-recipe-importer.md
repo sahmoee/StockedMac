@@ -34,3 +34,26 @@ Offline checks: `python3 scripts/test-importer-contract.py` and
 `python3 scripts/test-importer-outbox.py` with Xcode selected. Fixture dependencies
 are synthetic. `scripts/test-importer-smoke.swift` is a separate offline native
 view fixture for the temporary debug build.
+
+### Python fallback for public sources
+
+When a source's native scan is empty but its public recipe sitemaps are usable:
+```sh
+python3 scripts/harvest-recipes.py --sources SOURCE_ID --dry-run
+python3 scripts/harvest-recipes.py --sources SOURCE_ID --limit 25 --output /tmp/stocked-verified-queue.txt
+```
+Use a listed, enabled source ID (`--list`). The fallback follows that publisher's
+HTTPS sitemap tree only, observes robots and access limits, and writes candidate
+URLs after finding page-level Recipe JSON-LD containing a name, ingredients,
+directions, and a photo URL hint. A category or collection page is not a recipe.
+It does not fetch the photo, approve rights, import into your data, or publish
+anything. Add the resulting URLs to Stocked Mac's Queue and review each image
+and redistribution rights before approving a share. Publisher or robots
+refusals are not retried by changing identity or routes.
+
+Each run is paced with a per-source request/time budget. Within a source the
+script remembers robots rules and previously visited sitemap/recipe URLs; on
+interruption or when the run budget expires it checkpoints completed sources.
+The fallback deliberately may miss sources that require JavaScript, redirects,
+cross-host sitemaps, or have incomplete metadata. Do not work around a
+publisher's access restrictions. No external Python package is needed.
