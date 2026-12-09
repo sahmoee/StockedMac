@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 /// Local operator workflow over the existing Harvester and Stocked stores.
 struct MacImporterView: View {
     private enum Step: String, CaseIterable, Identifiable {
-        case sites = "Sites", search = "Search", queue = "Queue", imported = "Imported"
+        case sites = "Sites", search = "Search", queue = "Queue", imported = "Imported", shared = "Shared Catalogue"
         var id: Self { self }
         var icon: String {
             switch self {
@@ -12,11 +12,18 @@ struct MacImporterView: View {
             case .search: "magnifyingglass"
             case .queue: "tray.and.arrow.down"
             case .imported: "checkmark.circle"
+            case .shared: "books.vertical"
             }
         }
     }
 
     @Environment(HarvestModel.self) private var harvest
+    @Environment(MacKitchenStore.self) private var kitchen
+    @State private var sharedCatalogue = MacPublicRecipeSync.shared
+    @State private var sharedQuery = ""
+    @State private var sharedVisibleLimit = 80
+    @State private var sharedDetail: MacApprovedCatalogueRecipe?
+    @State private var sharedMatches: [MacApprovedCatalogueRecipe] = []
     @AppStorage("stocked.importer.siteIDs") private var savedIDs = ""
     @State private var step: Step = .sites
     @State private var siteID: String?
@@ -201,6 +208,7 @@ struct MacImporterView: View {
                 case .search: searchPage
                 case .queue: queuePage
                 case .imported: importedPage
+                case .shared: sharedCataloguePage
                 }
                 Divider()
                 statusFooter
@@ -225,6 +233,27 @@ struct MacImporterView: View {
         }
         .sheet(isPresented: $showPortable) { MacRecipeInterchangeView(isExportOnly: true).macThemedSurface() }
         .sheet(isPresented: $showBatchApproval) { batchApprovalSheet }
+        .sheet(item: $sharedDetail) { entry in sharedRecipeDetails(entry) }
+        .task(id: SharedSearchRevision(query: sharedQuery, entries: sharedCatalogue.catalogueRecipes.map(\.catalogueID))) {
+            guard step == .shared else { return }
+            let query = sharedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if query.isEmpty {
+                sharedMatches = []
+                return
+            }
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            let snapshot = sharedCatalogue.catalogueRecipes
+            let filtered = await Task.detached(priority: .utility) {
+                snapshot.filter { value in
+                    value.recipe.title.localizedCaseInsensitiveContains(query)
+                    || (value.recipe.sourceName?.localizedCaseInsensitiveContains(query) ?? false)
+                    || value.recipe.tags.contains { $0.localizedCaseInsensitiveContains(query) }
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            sharedMatches = filtered
+            sharedVisibleLimit = 80
+        }
         .sheet(item: $detail) { recipeDetails($0) }
         .sheet(isPresented: $showHousehold) {
             VStack(alignment: .trailing, spacing: 0) {
@@ -285,6 +314,7 @@ struct MacImporterView: View {
         case .search: "Find recipes across all your scanned sites."
         case .queue: "Import in batches. Your waiting links stay here when you close the app."
         case .imported: "Find recipes published to Stocked and your existing saved recipes."
+        case .shared: "The approved recipes everyone can browse in Stocked."
         }
     }
 
@@ -568,6 +598,86 @@ struct MacImporterView: View {
         detail = recipe
     }
 
+    private struct SharedSearchRevision: Equatable {
+        let query: String
+        let entries: [String]
+    }
+
+    private var sharedCataloguePage: some View {
+        let query = sharedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = query.isEmpty ? sharedCatalogue.catalogueRecipes : sharedMatches
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                TextField("Search the Shared Catalogue", text: $sharedQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("importer-shared-search")
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    Task { await sharedCatalogue.refresh(store: kitchen, force: true) }
+                }.disabled(sharedCatalogue.isSyncing)
+            }
+            HStack(spacing: 8) {
+                if sharedCatalogue.isSyncing { ProgressView().controlSize(.small) }
+                Text(sharedCatalogue.status).font(.caption).foregroundStyle(.secondary)
+            }
+            if visible.isEmpty {
+                ContentUnavailableView(
+                    query.isEmpty ? "No Shared Recipes Cached" : "No Matching Shared Recipes",
+                    systemImage: "books.vertical",
+                    description: Text(query.isEmpty ? "Refresh to check the shared catalogue." : "Try a recipe name or another ingredient.")
+                )
+            } else {
+                List(Array(visible.prefix(sharedVisibleLimit)), id: \.catalogueID) { entry in
+                    Button { sharedDetail = entry } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(entry.recipe.title).fontWeight(.medium)
+                            if let source = entry.recipe.sourceName, !source.isEmpty {
+                                Text(source).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                         .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }.listStyle(.inset)
+                if visible.count > sharedVisibleLimit {
+                    Button("Show More") { sharedVisibleLimit += 80 }
+                    Text("Showing \(min(sharedVisibleLimit, visible.count)) of \(visible.count)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }.padding(24)
+    }
+
+    private func sharedRecipeDetails(_ entry: MacApprovedCatalogueRecipe) -> some View {
+        let recipe = entry.recipe
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(recipe.title).font(.title2.weight(.semibold))
+                if let source = recipe.sourceName, !source.isEmpty { Text(source).foregroundStyle(.secondary) }
+                if let total = entry.totalTime, !total.isEmpty { Text("Total Time: \(total)").font(.caption) }
+                if let credit = recipe.imageAttribution, !credit.isEmpty {
+                    Text(credit).font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Ingredients").font(.headline)
+                ForEach(recipe.ingredients) { item in
+                    Text([item.amount, item.name].filter { !$0.isEmpty }.joined(separator: " "))
+                }
+                Text("Directions").font(.headline)
+                ForEach(Array(recipe.instructions.enumerated()), id: \.offset) { step in
+                    Text("\(step.offset + 1). \(step.element)")
+                }
+                if let address = recipe.sourceURL, let link = CooklangFederationPolicy.publicURL(address) {
+                    Link("View Original Source", destination: link)
+                    Button("Queue Source for Review") {
+                        harvest.appendImportURLs([link.absoluteString])
+                        sharedDetail = nil
+                        step = .queue
+                    }.disabled(queued.contains(link.absoluteString))
+                }
+                Button("Done") { sharedDetail = nil }.keyboardShortcut(.cancelAction)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+             .padding(24)
+        }.frame(width: 540, height: 470)
+    }
+
     private var importedPage: some View {
         Group {
             if completedRecipes.isEmpty {
@@ -716,6 +826,7 @@ struct MacImporterView: View {
         case .search: searchResults.count
         case .queue: harvest.queuedURLCount + unresolvedRecipes.count
         case .imported: completedRecipes.count
+        case .shared: sharedCatalogue.catalogueRecipes.count
         }
     }
 
