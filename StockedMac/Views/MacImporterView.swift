@@ -20,6 +20,7 @@ struct MacImporterView: View {
     @AppStorage("stocked.importer.siteIDs") private var savedIDs = ""
     @State private var step: Step = .sites
     @State private var siteID: String?
+    @State private var siteCuisineID: String?
     @State private var categoryID: String?
     @State private var picked = Set<String>()
     @State private var filter = ""
@@ -46,12 +47,40 @@ struct MacImporterView: View {
         let sources = Dictionary(harvest.sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return ids.compactMap { sources[$0] }
     }
+    private var siteCuisinesByID: [String: [RecipeBrowseCategory]] {
+        Dictionary(sites.map { ($0.id, ImporterBrowseEvidence.siteCuisines(tags: $0.tags)) }, uniquingKeysWith: { first, _ in first })
+    }
+    private var availableSiteCuisines: [RecipeBrowseCategory] {
+        Set(siteCuisinesByID.values.flatMap { $0 }).sorted(by: cuisineOrder)
+    }
+    private var visibleSites: [SourceProfile] {
+        let cuisines = siteCuisinesByID
+        return sites.compactMap { site -> (site: SourceProfile, firstCuisine: String?)? in
+            let labels = cuisines[site.id] ?? []
+            if let siteCuisineID, !labels.contains(where: { $0.id == siteCuisineID }) { return nil }
+            return (site, labels.sorted(by: cuisineOrder).first?.name)
+        }.sorted { lhs, rhs in
+            switch (lhs.firstCuisine, rhs.firstCuisine) {
+            case (let left?, let right?) where left != right:
+                return left.localizedStandardCompare(right) == .orderedAscending
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.site.name.localizedStandardCompare(rhs.site.name) == .orderedAscending
+            }
+        }.map { $0.site }
+    }
+
+    private func cuisineOrder(_ lhs: RecipeBrowseCategory, _ rhs: RecipeBrowseCategory) -> Bool {
+        lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+    }
+
     private var suggestedSites: [SourceProfile] {
         let saved = Set(ids)
         let query = suggestedSiteFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         return harvest.sources.filter {
             $0.enabled && $0.discoveryMode.supportsDiscovery && !saved.contains($0.id) &&
-            (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.baseURL.localizedCaseInsensitiveContains(query))
+            (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.baseURL.localizedCaseInsensitiveContains(query) ||
+             ImporterBrowseEvidence.siteCuisines(tags: $0.tags).contains(where: { $0.name.localizedCaseInsensitiveContains(query) }))
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -62,11 +91,12 @@ struct MacImporterView: View {
         var seen = Set<String>()
         var results: [DiscoveredLink] = []
         for site in sites {
-            for link in harvest.cachedReport(for: site.id)?.confirmed ?? [] {
+            let hubs = ImporterBrowseEvidence.collectionKeys(harvest.browseCategories(for: [site.id]))
+            for link in harvest.cachedReport(for: site.id)?.confirmed ?? [] where !hubs.contains(ImporterBrowseEvidence.key(link.url)) {
                 let title = name(link)
                 guard terms.allSatisfy({
                     title.localizedCaseInsensitiveContains($0) || link.url.localizedCaseInsensitiveContains($0)
-                }), seen.insert(link.url).inserted else { continue }
+                }), seen.insert(ImporterBrowseEvidence.key(link.url)).inserted else { continue }
                 results.append(link)
                 if results.count == 100 { return results }
             }
@@ -74,7 +104,7 @@ struct MacImporterView: View {
         return results
     }
 
-    private var chosenSite: SourceProfile? { sites.first { $0.id == siteID } }
+    private var chosenSite: SourceProfile? { visibleSites.first { $0.id == siteID } }
     private var categories: [SourceCategory] {
         guard let siteID else { return [] }
         return harvest.browseCategories(for: [siteID])
@@ -85,18 +115,14 @@ struct MacImporterView: View {
     private var working: Bool { harvest.isAutopilotRunning || harvest.isBulkVerifying || harvest.isImporting }
     private var matchedLinks: [DiscoveredLink] {
         let raw = report?.confirmed ?? []
-        let links: [DiscoveredLink]
-        if let category = chosenCategory {
-            let byURL = Dictionary(raw.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
-            links = harvest.cachedRecipes(for: category).map { byURL[$0] ?? DiscoveredLink(url: $0, title: nil, imageURL: nil) }
-        } else {
-            links = raw
-        }
-        var seen = Set<String>()
+        let included = chosenCategory.map { harvest.cachedRecipes(for: $0) }
+        let links = ImporterBrowseEvidence.recipes(
+            confirmed: raw, collectionKeys: ImporterBrowseEvidence.collectionKeys(categories),
+            includeURLs: included
+        )
         let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         return links.filter {
-            seen.insert($0.url).inserted &&
-            (query.isEmpty || name($0).localizedCaseInsensitiveContains(query) || $0.url.localizedCaseInsensitiveContains(query))
+            query.isEmpty || name($0).localizedCaseInsensitiveContains(query) || $0.url.localizedCaseInsensitiveContains(query)
         }.sorted { name($0).localizedStandardCompare(name($1)) == .orderedAscending }
     }
 
@@ -122,7 +148,14 @@ struct MacImporterView: View {
                 }
                 if step == .sites, !sites.isEmpty {
                     Section("Your Sites") {
-                        ForEach(sites) { site in
+                        Picker("Site Cuisine", selection: $siteCuisineID) {
+                            Text("All Cuisines").tag(String?.none)
+                            ForEach(availableSiteCuisines) { cuisine in
+                                Text(cuisine.name).tag(Optional(cuisine.id))
+                            }
+                        }.disabled(availableSiteCuisines.isEmpty)
+                         .accessibilityIdentifier("importer-site-cuisine")
+                        ForEach(visibleSites) { site in
                             Button {
                                 selectSite(site.id)
                             } label: {
@@ -177,7 +210,10 @@ struct MacImporterView: View {
         }
         .navigationSplitViewStyle(.prominentDetail)
         .navigationTitle("Stocked Recipe Importer")
-        .task(id: sites.map(\.id)) { selectAvailableSite() }
+        .onChange(of: availableSiteCuisines.map(\.id)) { _, cuisines in
+            if let siteCuisineID, !cuisines.contains(siteCuisineID) { self.siteCuisineID = nil }
+        }
+        .task(id: visibleSites.map(\.id)) { selectAvailableSite() }
         .onChange(of: harvest.discoveryReport?.finishedAt) { _, _ in
             if let latest = harvest.discoveryReport, latest.sourceID == siteID {
                 report = harvest.cachedReport(for: latest.sourceID) ?? latest
@@ -225,8 +261,10 @@ struct MacImporterView: View {
                 Text(subtitle).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
-            if step == .sites, !sites.isEmpty {
-                Button("Scan All Sites", systemImage: "arrow.clockwise") { scan(sites.map(\.id), refresh: false) }
+            if step == .sites, !visibleSites.isEmpty {
+                Button(siteCuisineID == nil ? "Scan All Sites" : "Scan Matching Sites", systemImage: "arrow.clockwise") {
+                    scan(visibleSites.map(\.id), refresh: false)
+                }
                     .disabled(working)
                 Button("Add Sites", systemImage: "plus") { showSiteSheet = true }
                     .buttonStyle(.borderedProminent)
@@ -286,12 +324,20 @@ struct MacImporterView: View {
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
-                    Picker("Category", selection: $categoryID) {
-                        Text("All Recipes").tag(String?.none)
-                        ForEach(categories) { category in
-                            Text("\(category.name) (\(category.recipeCount))").tag(Optional(category.id))
+                    Picker("Collection", selection: $categoryID) {
+                        Text("All Verified Recipes").tag(String?.none)
+                        ForEach(ImporterBrowseEvidence.CollectionKind.allCases, id: \.self) { kind in
+                            let collections = categories.filter { ImporterBrowseEvidence.collectionKind($0) == kind }
+                            if !collections.isEmpty {
+                                Section(kind.rawValue) {
+                                    ForEach(collections) { category in
+                                        Text(category.name).tag(Optional(category.id))
+                                    }
+                                }
+                            }
                         }
                     }.disabled(categories.isEmpty)
+                     .accessibilityIdentifier("importer-site-collection")
                     Spacer()
                     TextField("Filter recipes", text: $filter).textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 250)
@@ -300,6 +346,14 @@ struct MacImporterView: View {
                 recipeResults
             }
             .padding(24)
+        } else if siteCuisineID != nil {
+            ContentUnavailableView {
+                Label("No Sites Match This Cuisine", systemImage: "globe")
+            } description: {
+                Text("Choose another cuisine or show all saved sites.")
+            } actions: {
+                Button("Show All Cuisines") { siteCuisineID = nil }
+            }
         } else {
             ContentUnavailableView {
                 Label("Add Your Recipe Sites", systemImage: "globe")
@@ -318,7 +372,7 @@ struct MacImporterView: View {
             ContentUnavailableView(
                 filter.isEmpty ? (report == nil ? "No Scan Yet" : "No Recipes in This View") : "No Matching Recipes",
                 systemImage: "magnifyingglass",
-                description: Text(report == nil ? "Scan this site to find recipe pages and categories." : "Try a different category or clear the filter.")
+                description: Text(report == nil ? "Scan this site to find recipe pages and categories." : "Try another collection, rescan the source to verify more recipes, or clear the filter.")
             )
         } else {
             List(links, id: \.url) { link in
@@ -620,6 +674,7 @@ struct MacImporterView: View {
                                 Spacer()
                                 Button("Add") {
                                     savedIDs = (ids + [site.id]).joined(separator: "\n")
+                                    siteCuisineID = nil
                                     selectSite(site.id)
                                     step = .sites
                                 }.accessibilityLabel("Add \(site.name)")
@@ -643,6 +698,7 @@ struct MacImporterView: View {
                             savedIDs = (ids + added).filter { seen.insert($0).inserted }.joined(separator: "\n")
                             siteDraft = ""
                             siteMessage = ""
+                            siteCuisineID = nil
                             selectSite(first)
                             step = .sites
                             showSiteSheet = false
@@ -701,8 +757,8 @@ struct MacImporterView: View {
     }
 
     private func selectAvailableSite() {
-        if let siteID, sites.contains(where: { $0.id == siteID }) { return }
-        selectSite(sites.first?.id)
+        if let siteID, visibleSites.contains(where: { $0.id == siteID }) { return }
+        selectSite(visibleSites.first?.id)
     }
 
     private func removeSite(_ id: String) {
