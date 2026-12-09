@@ -4,11 +4,12 @@ import UniformTypeIdentifiers
 /// Local operator workflow over the existing Harvester and Stocked stores.
 struct MacImporterView: View {
     private enum Step: String, CaseIterable, Identifiable {
-        case sites = "Sites", queue = "Queue", imported = "Imported"
+        case sites = "Sites", search = "Search", queue = "Queue", imported = "Imported"
         var id: Self { self }
         var icon: String {
             switch self {
             case .sites: "globe"
+            case .search: "magnifyingglass"
             case .queue: "tray.and.arrow.down"
             case .imported: "checkmark.circle"
             }
@@ -22,6 +23,8 @@ struct MacImporterView: View {
     @State private var categoryID: String?
     @State private var picked = Set<String>()
     @State private var filter = ""
+    @State private var searchQuery = ""
+    @State private var suggestedSiteFilter = ""
     @State private var siteDraft = ""
     @State private var linkDraft = ""
     @State private var showSiteSheet = false
@@ -43,6 +46,34 @@ struct MacImporterView: View {
         let sources = Dictionary(harvest.sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return ids.compactMap { sources[$0] }
     }
+    private var suggestedSites: [SourceProfile] {
+        let saved = Set(ids)
+        let query = suggestedSiteFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        return harvest.sources.filter {
+            $0.enabled && $0.discoveryMode.supportsDiscovery && !saved.contains($0.id) &&
+            (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.baseURL.localizedCaseInsensitiveContains(query))
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private var searchResults: [DiscoveredLink] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query.count >= 2 else { return [] }
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        var seen = Set<String>()
+        var results: [DiscoveredLink] = []
+        for site in sites {
+            for link in harvest.cachedReport(for: site.id)?.confirmed ?? [] {
+                let title = name(link)
+                guard terms.allSatisfy({
+                    title.localizedCaseInsensitiveContains($0) || link.url.localizedCaseInsensitiveContains($0)
+                }), seen.insert(link.url).inserted else { continue }
+                results.append(link)
+                if results.count == 100 { return results }
+            }
+        }
+        return results
+    }
+
     private var chosenSite: SourceProfile? { sites.first { $0.id == siteID } }
     private var categories: [SourceCategory] {
         guard let siteID else { return [] }
@@ -134,6 +165,7 @@ struct MacImporterView: View {
                 Divider()
                 switch step {
                 case .sites: sitePage
+                case .search: searchPage
                 case .queue: queuePage
                 case .imported: importedPage
                 }
@@ -212,6 +244,7 @@ struct MacImporterView: View {
     private var subtitle: String {
         switch step {
         case .sites: "Scan recipe websites, then choose what to queue."
+        case .search: "Find recipes across all your scanned sites."
         case .queue: "Import in batches. Your waiting links stay here when you close the app."
         case .imported: "Find recipes published to Stocked and your existing saved recipes."
         }
@@ -315,6 +348,36 @@ struct MacImporterView: View {
                 }.buttonStyle(.borderedProminent).disabled(picked.isEmpty)
             }
         }
+    }
+
+    private var searchPage: some View {
+        let results = searchResults
+        return VStack(alignment: .leading, spacing: 14) {
+            TextField("Search scanned sites", text: $searchQuery)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("importer-global-search")
+            if results.isEmpty {
+                ContentUnavailableView(
+                    searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 ? "Search Recipes" : "No Matching Recipes",
+                    systemImage: "magnifyingglass",
+                    description: Text("Scan one or more recipe sites first. Search checks saved results without starting an import.")
+                )
+            } else {
+                List(results, id: \.url) { link in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(name(link)).fontWeight(.medium)
+                            Text(URL(string: link.url)?.host() ?? link.url).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(queued.contains(link.url) ? "Queued" : "Add to Queue") {
+                            harvest.appendImportURLs([link.url])
+                        }.disabled(queued.contains(link.url))
+                    }
+                }.listStyle(.inset)
+                 .accessibilityIdentifier("importer-global-results")
+            }
+        }.padding(24)
     }
 
     private var queuePage: some View {
@@ -545,6 +608,26 @@ struct MacImporterView: View {
                 .frame(minHeight: 150).border(.quaternary)
                 .accessibilityLabel("Recipe site list")
             if !siteMessage.isEmpty { Text(siteMessage).font(.callout).foregroundStyle(.secondary) }
+            if !harvest.sources.isEmpty {
+                Divider()
+                Text("Suggested Sites").font(.headline)
+                TextField("Find a built-in site", text: $suggestedSiteFilter).textFieldStyle(.roundedBorder)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(suggestedSites.prefix(20))) { site in
+                            HStack {
+                                Text(site.name)
+                                Spacer()
+                                Button("Add") {
+                                    savedIDs = (ids + [site.id]).joined(separator: "\n")
+                                    selectSite(site.id)
+                                    step = .sites
+                                }.accessibilityLabel("Add \(site.name)")
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(height: 115)
+            }
             HStack {
                 Button("Open List…") { openSiteFile = true }.disabled(savingSites)
                 Spacer()
@@ -574,6 +657,7 @@ struct MacImporterView: View {
     private func count(_ step: Step) -> Int {
         switch step {
         case .sites: sites.count
+        case .search: searchResults.count
         case .queue: harvest.queuedURLCount + unresolvedRecipes.count
         case .imported: completedRecipes.count
         }
