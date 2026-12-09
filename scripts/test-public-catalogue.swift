@@ -1,21 +1,29 @@
 // Standalone smoke harness: compile with the production Models.swift,
 // MacSharedTypes.swift, KitchenMetrics.swift, MacBuildConfig.swift and
-// MacPublicRecipeSync.swift. Only transport/store are fakes.
+// MacPublicRecipeSync.swift. Only transport/store are fakes; no network or account data.
 import Foundation
 
 @MainActor final class MacKitchenStore {
-    var recipes: [UserRecipe] = []
-    func mergePublicRecipes(_ rows: [UserRecipe]) { recipes.append(contentsOf: rows) }
+    var recipes: [UserRecipe] = [UserRecipe(title: "Private saved recipe")]
 }
 
-@MainActor enum MacWorkerClient {
-    static var isConfigured = true
-    static var responses: [Data] = []
-    static var cursors: [String?] = []
-    static func getData(path: String, query: [String: String], timeout: TimeInterval) async throws -> Data {
-        precondition(path == "harvest/recipes" && query["pageSize"] == "100")
-        cursors.append(query["cursor"])
-        guard !responses.isEmpty else { throw MacServiceError.offline }
+private actor FixtureTransport {
+    var responses: [Data] = []
+    var cursors: [String?] = []
+
+    func feed(_ pages: [Data]) { responses = pages }
+    func observedCursors() -> [String?] { cursors }
+    func get(_ request: URLRequest) throws -> Data {
+        precondition(request.httpMethod == "GET" && !request.httpShouldHandleCookies)
+        precondition(request.allHTTPHeaderFields?.isEmpty ?? true)
+        guard let url = request.url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            preconditionFailure("missing URL")
+        }
+        precondition(parts.scheme == "https" && parts.host == "api.sowensstudios.com")
+        precondition(parts.path == "/stocked/harvest/approved-recipes")
+        precondition(parts.queryItems?.first?.value == "100")
+        cursors.append(parts.queryItems?.first(where: { $0.name == "cursor" })?.value)
+        guard !responses.isEmpty else { throw URLError(.notConnectedToInternet) }
         return responses.removeFirst()
     }
 }
@@ -76,20 +84,93 @@ import Foundation
         tracked.sourceURL = "https://publisher.example/soup/?utm_source=test#section"
         precondition(MacPublicRecipePage.identity(tracked) == MacPublicRecipePage.identity(a.recipes[0]))
 
-        MacWorkerClient.responses = [try page([], complete: false, cursor: "next"), data]
-        let store = MacKitchenStore()
-        let sync = MacPublicRecipeSync()
-        await sync.refresh(store: store, maxPages: .max)
-        precondition(MacWorkerClient.cursors.count == 2 && MacWorkerClient.cursors[1] == "next")
-        precondition(store.recipes.count == 1 && sync.lastCompleteCount == 1 && !sync.isSyncing)
-        precondition(sync.pagesLoaded == 2 && sync.lastCompletedAt != nil)
+        let k1 = String(repeating: "a", count: 64)
+        let k2 = String(repeating: "b", count: 64)
+        let k3 = String(repeating: "c", count: 64)
+        let digest = String(repeating: "d", count: 64)
+        let version1 = "11111111-1111-1111-1111-111111111111"
+        let version2 = "22222222-2222-2222-2222-222222222222"
+        let version3 = "33333333-3333-3333-3333-333333333333"
+        func managedRow(_ id: String, name: String) -> [String: Any] {
+            var result = row
+            result.removeValue(forKey: "image")
+            result["id"] = id
+            result["sourceURL"] = "https://publisher.example/" + name
+            result["title"] = name
+            result["imageURL"] = MacApprovedCataloguePage.photoPrefix + id + "/" + digest + ".jpg"
+            result["prepTime"] = "5 min"
+            result["cookTime"] = "7 min"
+            result["totalTime"] = "12 min"
+            result["imageAttribution"] = "Licensed photo credit"
+            return result
+        }
+        func managed(_ rows: [[String: Any]], revision: String? = version1,
+                     cursor: String? = nil, withdrawn: [String] = [],
+                     kind: String = "managed-v1") throws -> Data {
+            let envelope: [String: Any] = ["version": 2, "schemaVersion": 2, "catalogueKind": kind,
+                "catalogueRevision": revision as Any? ?? NSNull(), "count": rows.count, "recipes": rows,
+                "complete": cursor == nil, "nextCursor": cursor as Any? ?? NSNull(), "withdrawnRecipeIDs": withdrawn]
+            return try JSONSerialization.data(withJSONObject: envelope)
+        }
+        func reject(_ input: Data, after: String? = nil) {
+            do { _ = try MacApprovedCataloguePage.decode(input, after: after); preconditionFailure("invalid page accepted") }
+            catch {}
+        }
+        let first = managedRow(k1, name: "Soup")
+        let second = managedRow(k2, name: "Stew")
+        let third = managedRow(k3, name: "Bread")
+        var fake = first
+        fake["imageURL"] = "https://example.org/fake.jpg"
+        reject(try managed([fake]))
+        fake["imageURL"] = MacApprovedCataloguePage.photoPrefix + k2 + "/" + digest + ".jpg"
+        reject(try managed([fake]))
+        reject(try managed([first], kind: "legacy"))
+        reject(try managed([first], withdrawn: [k1]))
+        reject(try managed([first], cursor: k2))
+        reject(try managed([first]), after: k1)
+        reject(try managed([first], revision: nil))
+        let virgin = try MacApprovedCataloguePage.decode(managed([], revision: nil), after: nil)
+        precondition(virgin.entries.isEmpty && virgin.nextCursor == nil)
+        let committed = try MacApprovedCataloguePage.decode(managed([first]), after: nil).entries[0]
+        precondition(committed.totalTime == "12 min" && committed.recipe.cookTime == "7 min")
+        precondition(committed.recipe.imageAttribution == "Licensed photo credit")
 
-        MacWorkerClient.responses = [try page([row], complete: nil)]
-        await sync.refresh(store: store, maxPages: .max)
-        precondition(sync.status.contains("server update needed"))
-        MacWorkerClient.responses = [try page([], complete: false, cursor: "repeat"), try page([], complete: false, cursor: "repeat")]
-        await sync.refresh(store: store, maxPages: .max)
-        precondition(sync.status.contains("incomplete") && !sync.isSyncing)
-        print("Public catalogue decoder/pagination smoke tests passed")
+        let transport = FixtureTransport()
+        let store = MacKitchenStore()
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let cache = temp.appendingPathComponent("approved.json")
+        let sync = MacPublicRecipeSync(cacheURL: cache, pageDelay: .zero, fetch: { try await transport.get($0) })
+        await transport.feed([try managed([first], cursor: k1)])
+        await sync.refresh(store: store, maxPages: 1)
+        precondition(sync.lastCompleteCount == nil && sync.catalogueRecipes.map(\.id) == [k1])
+        precondition(sync.catalogueRecipes.first?.recipe.belongsToMyCollection == false)
+
+        let restarted = MacPublicRecipeSync(cacheURL: cache, pageDelay: .zero, fetch: { try await transport.get($0) })
+        await transport.feed([try managed([first], cursor: k1), try managed([second])])
+        await restarted.refresh(store: store, maxPages: 1)
+        precondition(restarted.lastCompleteCount == 2 && restarted.catalogueRecipes.map(\.id) == [k1, k2])
+        let requested = await transport.observedCursors()
+        precondition(requested == [nil, nil, k1])
+        precondition(store.recipes.count == 1 && store.recipes[0].title == "Private saved recipe")
+
+        // Tombstones from the first page immediately remove a recipe even if a later
+        // request fails, and a restart keeps the deletion durably.
+        await transport.feed([try managed([], revision: version2, cursor: k1, withdrawn: [k1])])
+        await restarted.refresh(store: store, maxPages: 2)
+        precondition(restarted.status.contains("incomplete") && restarted.catalogueRecipes.map(\.id) == [k2])
+        let retried = MacPublicRecipeSync(cacheURL: cache, pageDelay: .zero, fetch: { try await transport.get($0) })
+        await retried.refresh(store: store, maxPages: 1)
+        precondition(retried.catalogueRecipes.map(\.id) == [k2])
+
+        // Changed revision mid-walk cannot commit rows or discard the old valid snapshot.
+        await transport.feed([try managed([], revision: version2, cursor: k1, withdrawn: [k1]),
+            try managed([third], revision: version3)])
+        await retried.refresh(store: store, maxPages: 1)
+        precondition(retried.status.contains("incomplete") && retried.catalogueRecipes.map(\.id) == [k2])
+        await transport.feed([try managed([third], revision: version3)])
+        await retried.refresh(store: store, maxPages: 2)
+        precondition(retried.lastCompleteCount == 1 && retried.catalogueRecipes.map(\.id) == [k3])
+        print("Mac approved catalogue offline transport, metadata, persistence, cursor, revision and withdrawal checks passed")
     }
 }

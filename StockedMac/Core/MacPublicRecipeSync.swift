@@ -1,150 +1,343 @@
 import Foundation
-import CryptoKit
 import Observation
 
-/// Reads the same public recipe records used by iOS, without a household gate.
+/// The shared catalogue is a read-only mirror, not part of the Mac's household or
+/// saved recipes. Old local/legacy rows are left untouched and never presented here.
 @MainActor @Observable
 final class MacPublicRecipeSync {
     static let shared = MacPublicRecipeSync()
     private(set) var isSyncing = false
-    private(set) var status: String
+    private(set) var status = "Shared catalogue not yet refreshed"
     private(set) var lastCompleteCount: Int?
     private(set) var lastCompletedAt: Date?
     private(set) var pagesLoaded = 0
     private(set) var rejectedCount = 0
+    private(set) var catalogueRecipes: [MacApprovedCatalogueRecipe] = []
     @ObservationIgnored private var loop: Task<Void, Never>?
+    @ObservationIgnored private var loaded = false
+    @ObservationIgnored private var restoreTask: Task<MacApprovedCatalogueCache?, Never>?
+    @ObservationIgnored private var cache = MacApprovedCatalogueCache()
+    @ObservationIgnored private let cacheURL: URL?
+    @ObservationIgnored private let fetch: @Sendable (URLRequest) async throws -> Data
+    @ObservationIgnored private let pageDelay: Duration
 
-    private static let cursorKey = "publicRecipeCatalogueCursor.v1"
-    private static let completedAtKey = "publicRecipeCatalogueCompletedAt.v1"
-    private static let completedCountKey = "publicRecipeCatalogueCompletedCount.v1"
-    /// First-page digest of the last fully completed walk, and of the walk now in progress. When a
-    /// new automatic pass sees the same first page within `unchangedWindow` of completion, the
-    /// whole re-walk (network, decode and merge of every page) is skipped. Manual refresh forces it.
-    private static let firstPageDigestKey = "publicRecipeCatalogueFirstPageDigest.v1"
-    private static let pendingDigestKey = "publicRecipeCataloguePendingDigest.v1"
-    private static let unchangedWindow: TimeInterval = 3 * 60 * 60
-
-    init(defaults: UserDefaults = .standard) {
-        let timestamp = defaults.double(forKey: Self.completedAtKey)
-        let count = defaults.object(forKey: Self.completedCountKey) as? Int
-        lastCompletedAt = timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
-        lastCompleteCount = count
-        status = count.map { "\($0) cached shared recipes · checking for updates" }
-            ?? "Shared catalogue not yet refreshed"
+    init(cacheURL: URL? = MacApprovedCatalogueTransport.defaultCacheURL,
+         pageDelay: Duration = .milliseconds(750),
+         fetch: @escaping @Sendable (URLRequest) async throws -> Data = { try await MacApprovedCatalogueTransport.read($0) }) {
+        self.cacheURL = cacheURL
+        self.pageDelay = pageDelay
+        self.fetch = fetch
     }
 
-    func start(store: MacKitchenStore) {
+    func start(store _: MacKitchenStore) {
         guard loop == nil else { return }
-        loop = Task { [weak self, weak store] in
-            // The durable on-disk catalogue is available immediately. Give AppKit and
-            // the Harvester time to finish restoring the window before doing network
-            // decoding/merging; otherwise independent launch jobs briefly compete for
-            // the same core and make an already-cached library feel slow.
+        loop = Task { [weak self] in
+            await self?.restoreIfNeeded()
             do { try await Task.sleep(for: .seconds(20)) } catch { return }
             while !Task.isCancelled {
-                guard let self, let store else { return }
-                // Four 100-row pages is a large warm batch without decoding the complete
-                // remote catalogue in one launch. The committed cursor resumes next pass.
-                await self.refresh(store: store, maxPages: 4)
-                do { try await Task.sleep(for: .seconds(900)) } catch { return }
+                guard let self else { return }
+                await self.refreshCatalogue(maxPages: 4, force: false)
+                do {
+                    try await Task.sleep(for: .seconds(self.cache.pending == nil ? 900 : 30))
+                } catch { return }
             }
         }
     }
 
-    func refresh(store: MacKitchenStore, maxPages: Int = 4, force: Bool = false) async {
-        guard !isSyncing else { return }
-        guard MacWorkerClient.isConfigured else {
-            status = "Configure the Worker to load the shared catalogue"
-            return
+    // Retain the callers' existing API, but never read or mutate their private store.
+    func refresh(store _: MacKitchenStore, maxPages: Int = 4, force: Bool = false) async {
+        await refreshCatalogue(maxPages: maxPages, force: force)
+    }
+
+    private func restoreIfNeeded() async {
+        guard !loaded else { return }
+        guard let cacheURL else { loaded = true; return }
+        if restoreTask == nil {
+            restoreTask = Task.detached(priority: .utility) {
+                MacApprovedCatalogueCache.read(from: cacheURL)
+            }
         }
+        let cached = await restoreTask?.value
+        guard !loaded else { return }
+        loaded = true
+        restoreTask = nil
+        if let cached { cache = cached; showSnapshot() }
+    }
+
+    private func showSnapshot() {
+        let rows = cache.committed?.rows ?? cache.pending?.rows ?? [:]
+        catalogueRecipes = rows.values.sorted { $0.catalogueID < $1.catalogueID }
+        lastCompleteCount = cache.committed?.rows.count
+        lastCompletedAt = cache.committed?.finishedAt
+        if cache.pending == nil, cache.committed != nil {
+            status = "\(rows.count) approved recipes · catalogue up to date"
+        } else if let pending = cache.pending {
+            status = "\(pending.rows.count) approved recipes checked · more updates scheduled"
+        }
+    }
+
+    private func page(after cursor: String?) async throws -> MacApprovedCataloguePage {
+        let request = try MacApprovedCatalogueTransport.request(after: cursor)
+        let data = try await fetch(request)
+        return try await Task.detached(priority: .utility) {
+            try MacApprovedCataloguePage.decode(data, after: cursor)
+        }.value
+    }
+
+    private func saveCache() async throws {
+        guard let cacheURL else { return }
+        let snapshot = cache
+        try await Task.detached(priority: .utility) {
+            try snapshot.write(to: cacheURL)
+        }.value
+    }
+
+    private func refreshCatalogue(maxPages: Int, force: Bool) async {
+        await restoreIfNeeded()
+        guard !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
-        var cursor = UserDefaults.standard.string(forKey: Self.cursorKey)
-        var seenCursors = Set(cursor.map { [$0] } ?? [])
-        var identities = Set<String>()
-        var pendingRecipes: [UserRecipe] = []
-        var pendingCursor: String?
         pagesLoaded = 0
         rejectedCount = 0
+        var changed = false
         do {
-            repeat {
-                try Task.checkCancellation()
-                var query = ["pageSize": "100"]
-                if let cursor { query["cursor"] = cursor }
-                let data = try await MacWorkerClient.getData(path: "harvest/recipes", query: query, timeout: 45)
-                if pagesLoaded == 0, cursor == nil {
-                    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                    let defaults = UserDefaults.standard
-                    if !force, defaults.string(forKey: Self.firstPageDigestKey) == digest,
-                       let done = lastCompletedAt, done <= Date(),
-                       Date().timeIntervalSince(done) < Self.unchangedWindow, !store.recipes.isEmpty {
-                        status = "\(store.recipes.count) cached recipes · catalogue up to date"
-                        return
-                    }
-                    defaults.set(digest, forKey: Self.pendingDigestKey)
-                }
-                let base = MacBuildConfig.receiptWorkerURL
-                let page = try await Task.detached(priority: .utility) {
-                    try MacPublicRecipePage.decode(data, baseURL: base)
-                }.value
-                try Task.checkCancellation()
-                pagesLoaded += 1
-                rejectedCount += page.rejectedCount
-                // Merge text/URLs only. Artwork is fetched by visible rows, never by a
-                // whole-library image download that delays browsing or spikes memory.
-                pendingRecipes.append(contentsOf: page.recipes)
-                for recipe in page.recipes { identities.insert(MacPublicRecipePage.identity(recipe)) }
-                status = "Loading page \(pagesLoaded) · \(identities.count) shared recipes"
-                guard let complete = page.complete else {
-                    store.mergePublicRecipes(pendingRecipes)
-                    status = "Loaded legacy catalogue; server update needed for all recipes"
-                    return
-                }
-                if complete {
-                    store.mergePublicRecipes(pendingRecipes)
-                    UserDefaults.standard.removeObject(forKey: Self.cursorKey)
-                    if let pending = UserDefaults.standard.string(forKey: Self.pendingDigestKey) {
-                        UserDefaults.standard.set(pending, forKey: Self.firstPageDigestKey)
-                    }
-                    lastCompleteCount = store.recipes.count
-                    let completedAt = Date()
-                    lastCompletedAt = completedAt
-                    UserDefaults.standard.set(store.recipes.count, forKey: Self.completedCountKey)
-                    UserDefaults.standard.set(completedAt.timeIntervalSince1970, forKey: Self.completedAtKey)
-                    status = "\(store.recipes.count) cached recipes · catalogue up to date"
-                        + (rejectedCount == 0 ? "" : " · \(rejectedCount) invalid records skipped")
-                    return
-                }
-                guard let next = page.nextCursor, !next.isEmpty, seenCursors.insert(next).inserted else {
-                    throw MacServiceError.malformedResponse("Catalogue pagination did not advance")
-                }
-                cursor = next
-                pendingCursor = next
-                if pagesLoaded >= max(1, maxPages) {
-                    // Coalesce the warm batch into one observable mutation and one
-                    // complete-library JSON write. Four page-by-page writes previously
-                    // produced a sustained full-core burst on an 11k-recipe library.
-                    store.mergePublicRecipes(pendingRecipes)
-                    UserDefaults.standard.set(next, forKey: Self.cursorKey)
-                    status = "\(store.recipes.count) recipes cached · more updates scheduled"
-                    return
-                }
-                // Pages are deliberately paced. Nothing visible waits for this because
-                // prior pages remain in the durable local cache.
-                do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
-            } while !Task.isCancelled
-        } catch {
-            // Retain completely decoded pages even if a later request fails. The cursor
-            // advances only after their single coalesced write has been scheduled.
-            if !pendingRecipes.isEmpty {
-                store.mergePublicRecipes(pendingRecipes)
-                if let pendingCursor { UserDefaults.standard.set(pendingCursor, forKey: Self.cursorKey) }
+            let head = try await page(after: nil)
+            // Any valid tombstone removes an already-visible cache row immediately,
+            // even if another page fails before the new snapshot can commit.
+            changed = cache.withdraw(head.withdrawn) || changed
+            if changed { showSnapshot() }
+            if cache.committed?.revision == head.revision,
+               cache.committed != nil, cache.pending == nil, !force {
+                if changed { try await saveCache() }
+                showSnapshot()
+                return
             }
-            status = "Catalogue refresh incomplete · \(error.localizedDescription)"
+            let resume = cache.pending?.revision == head.revision && cache.pending != nil && !force
+            if !resume {
+                cache.pending = MacApprovedCatalogueCache.Walk(revision: head.revision)
+                changed = true
+            }
+            let budget = min(16, max(1, maxPages))
+            for _ in 0..<budget {
+                try Task.checkCancellation()
+                guard let walk = cache.pending else { break }
+                let next = if let cursor = walk.cursor { try await page(after: cursor) } else { head }
+                pagesLoaded += 1
+                changed = cache.withdraw(next.withdrawn) || changed
+                if changed, !next.withdrawn.isEmpty { showSnapshot() }
+                guard next.revision == walk.revision else {
+                    cache.pending = nil
+                    changed = true
+                    throw URLError(.cannotDecodeContentData)
+                }
+                try cache.accept(next)
+                changed = true
+                if cache.pending == nil { break }
+                try await Task.sleep(for: pageDelay)
+            }
+            if changed { try await saveCache() }
+            showSnapshot()
+        } catch {
+            // A failed page never replaces the committed snapshot, but successfully
+            // parsed withdrawals and resumable progress must survive a restart.
+            if changed { try? await saveCache() }
+            showSnapshot()
+            status = "Catalogue refresh incomplete · keeping the last available recipes"
         }
     }
 }
 
+nonisolated struct MacApprovedCatalogueRecipe: Identifiable, Codable, Sendable {
+    let catalogueID: String
+    let recipe: UserRecipe
+    let totalTime: String?
+    var id: String { catalogueID }
+}
+
+nonisolated struct MacApprovedCataloguePage: Sendable {
+    let revision: String?
+    let nextCursor: String?
+    let entries: [MacApprovedCatalogueRecipe]
+    let withdrawn: [String]
+
+    static let maxPageBytes = 2 * 1024 * 1024
+    static let photoPrefix = "https://api.sowensstudios.com/stocked/harvest/approved-photo/"
+
+    static func validID(_ id: String) -> Bool {
+        id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func ownsPhoto(_ url: String, id: String) -> Bool {
+        let start = photoPrefix + id + "/"
+        guard url.hasPrefix(start), url.hasSuffix(".jpg") else { return false }
+        return validID(String(url.dropFirst(start.count).dropLast(4)))
+    }
+
+    static func decode(_ data: Data, after cursor: String?) throws -> Self {
+        let malformed = URLError(.cannotDecodeContentData)
+        guard data.count <= maxPageBytes,
+              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["version"] as? Int == 2, object["schemaVersion"] as? Int == 2,
+              object["catalogueKind"] as? String == "managed-v1",
+              let rows = object["recipes"] as? [[String: Any]],
+              let withdrawals = object["withdrawnRecipeIDs"] as? [String],
+              withdrawals.count <= 100, rows.count <= 100 - withdrawals.count,
+              object["count"] as? Int == rows.count, let complete = object["complete"] as? Bool else { throw malformed }
+        let revision = object["catalogueRevision"] as? String
+        let virgin = object["catalogueRevision"] is NSNull && complete && cursor == nil &&
+            rows.isEmpty && withdrawals.isEmpty
+        guard revision.map({ UUID(uuidString: $0) != nil }) ?? virgin else { throw malformed }
+        let recipeIDs = rows.compactMap { $0["id"] as? String }
+        let ids = recipeIDs + withdrawals
+        guard recipeIDs.count == rows.count, Set(ids).count == ids.count,
+              ids.allSatisfy({ validID($0) && $0 > (cursor ?? "") }) else { throw malformed }
+        let next = object["nextCursor"] as? String
+        guard complete ? object["nextCursor"] is NSNull : (next != nil && next == ids.max()) else { throw malformed }
+        let decoded = try MacPublicRecipePage.decode(data, baseURL: "https://api.sowensstudios.com")
+        // The legacy decoder is used only as a text/ingredient mapper. Canonical
+        // identity, provenance, row count and image ownership are enforced here.
+        guard decoded.recipes.count == rows.count else { throw malformed }
+        let entries = try zip(zip(rows, recipeIDs), decoded.recipes).map { pair, decodedRecipe in
+            let (row, id) = pair
+            var recipe = decodedRecipe
+            recipe.collectionSavedByUser = false
+            guard let image = recipe.imageURL, ownsPhoto(image, id: id) else { throw malformed }
+            let duration = (row["totalTime"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return MacApprovedCatalogueRecipe(catalogueID: id, recipe: recipe,
+                                              totalTime: duration.flatMap { $0.isEmpty ? nil : $0 })
+        }
+        return Self(revision: revision, nextCursor: next, entries: entries, withdrawn: withdrawals)
+    }
+}
+
+nonisolated private struct MacApprovedCatalogueCache: Codable, Sendable {
+    struct Snapshot: Codable, Sendable {
+        let revision: String?
+        var rows: [String: MacApprovedCatalogueRecipe]
+        let finishedAt: Date
+    }
+
+    struct Walk: Codable, Sendable {
+        let revision: String?
+        var rows: [String: MacApprovedCatalogueRecipe] = [:]
+        var cursor: String?
+        var pages = 0
+    }
+
+    static let maxRows = 20_000
+    static let maxPages = 400
+    static let maxBytes = 128 * 1024 * 1024
+    var committed: Snapshot?
+    var pending: Walk?
+
+    mutating func withdraw(_ ids: [String]) -> Bool {
+        var changed = false
+        for id in ids {
+            if committed?.rows.removeValue(forKey: id) != nil { changed = true }
+            if pending?.rows.removeValue(forKey: id) != nil { changed = true }
+        }
+        return changed
+    }
+
+    mutating func accept(_ page: MacApprovedCataloguePage) throws {
+        guard var walk = pending, walk.revision == page.revision, walk.pages < Self.maxPages,
+              walk.rows.count + page.entries.count <= Self.maxRows else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        for entry in page.entries { walk.rows[entry.catalogueID] = entry }
+        walk.pages += 1
+        if let next = page.nextCursor {
+            walk.cursor = next
+            pending = walk
+        } else {
+            committed = Snapshot(revision: walk.revision, rows: walk.rows, finishedAt: Date())
+            pending = nil
+        }
+    }
+
+    static func read(from url: URL) -> Self? {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= maxBytes, let bytes = try? Data(contentsOf: url),
+              bytes.count <= maxBytes, let cache = try? JSONDecoder().decode(Self.self, from: bytes) else { return nil }
+        func valid(_ rows: [String: MacApprovedCatalogueRecipe]) -> Bool {
+            rows.count <= maxRows && rows.allSatisfy { id, row in
+                id == row.catalogueID && MacApprovedCataloguePage.validID(id) &&
+                MacApprovedCataloguePage.ownsPhoto(row.recipe.imageURL ?? "", id: id)
+            }
+        }
+        guard cache.committed.map({ valid($0.rows) }) ?? true,
+              cache.pending.map({ $0.pages > 0 && $0.pages < maxPages && valid($0.rows) &&
+                  $0.cursor.map(MacApprovedCataloguePage.validID) == true }) ?? true else { return nil }
+        return cache
+    }
+
+    func write(to url: URL) throws {
+        let data = try JSONEncoder().encode(self)
+        guard data.count <= Self.maxBytes else { throw URLError(.dataLengthExceedsMaximum) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+}
+
+nonisolated enum MacApprovedCatalogueTransport {
+    static var defaultCacheURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("com.sowens.StockedMac", isDirectory: true)
+            .appendingPathComponent("approved-catalogue-v2.json")
+    }
+
+    static func request(after cursor: String?) throws -> URLRequest {
+        var parts = URLComponents()
+        parts.scheme = "https"
+        parts.host = "api.sowensstudios.com"
+        parts.path = "/stocked/harvest/approved-recipes"
+        parts.queryItems = [URLQueryItem(name: "pageSize", value: "100")]
+        if let cursor {
+            guard MacApprovedCataloguePage.validID(cursor) else { throw URLError(.badURL) }
+            parts.queryItems?.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        guard let url = parts.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        return request
+    }
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }()
+
+    static func read(_ request: URLRequest) async throws -> Data {
+        let (stream, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url == request.url, http.mimeType == "application/json",
+              response.expectedContentLength <= Int64(MacApprovedCataloguePage.maxPageBytes) else {
+            stream.task.cancel()
+            throw URLError(.badServerResponse)
+        }
+        var result = Data()
+        for try await byte in stream {
+            guard result.count < MacApprovedCataloguePage.maxPageBytes else {
+                stream.task.cancel()
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+            result.append(byte)
+        }
+        return result
+    }
+
+    nonisolated private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+}
 nonisolated struct MacPublicRecipePage: Sendable {
     var recipes: [UserRecipe]
     var complete: Bool?
