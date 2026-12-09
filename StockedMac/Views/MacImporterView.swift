@@ -248,13 +248,26 @@ struct MacImporterView: View {
             }
             do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
             let snapshot = sharedCatalogue.catalogueRecipes
-            let filtered = await Task.detached(priority: .utility) {
-                snapshot.filter { value in
-                    value.recipe.title.localizedCaseInsensitiveContains(query)
-                    || (value.recipe.sourceName?.localizedCaseInsensitiveContains(query) ?? false)
-                    || value.recipe.tags.contains { $0.localizedCaseInsensitiveContains(query) }
+            let filtering = Task.detached(priority: .utility) {
+                var result: [MacApprovedCatalogueRecipe] = []
+                for value in snapshot {
+                    guard !Task.isCancelled else { return [] }
+                    let recipe = value.recipe
+                    if recipe.title.localizedCaseInsensitiveContains(query)
+                        || (recipe.sourceName?.localizedCaseInsensitiveContains(query) ?? false)
+                        || recipe.cuisine.localizedCaseInsensitiveContains(query)
+                        || recipe.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+                        || recipe.ingredients.contains(where: { $0.name.localizedCaseInsensitiveContains(query) }) {
+                        result.append(value)
+                    }
                 }
-            }.value
+                return result
+            }
+            let filtered = await withTaskCancellationHandler {
+                await filtering.value
+            } onCancel: {
+                filtering.cancel()
+            }
             guard !Task.isCancelled else { return }
             sharedMatches = filtered
             sharedAppliedQuery = query
@@ -307,9 +320,10 @@ struct MacImporterView: View {
             if step == .imported {
                 Menu("Options", systemImage: "ellipsis.circle") {
                     Button("Export Existing Recipes", systemImage: "doc.badge.arrow.up") { showPortable = true }
-                    Button("Household Sync", systemImage: "person.2") { showHousehold = true }
                 }
             }
+            Button("Household Sync", systemImage: "person.2") { showHousehold = true }
+                .accessibilityIdentifier("importer-household-sync")
         }
         .padding(24)
     }
