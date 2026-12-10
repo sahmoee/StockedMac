@@ -190,3 +190,40 @@ extension MacLinkedSourceCatalogueTests {
         XCTAssertEqual(model.pendingLinkedShareCount, 0)
     }
 }
+
+extension MacLinkedSourceCatalogueTests {
+    func testMobileReviewContinuesPastAnEmptyFilteredPageAndDeduplicates() async throws {
+        let cursor = "pending:2026-12-10T04:00:00.000Z:11111111-1111-4111-8111-111111111111"
+        let id = UUID()
+        let link = "https://www.allrecipes.com/recipe/example"
+        var requests: [String?] = []
+        let links = try await HarvestCloudSync.pendingMobileLinks { got in
+            requests.append(got)
+            let first = got == nil
+            let row: [String: Any] = [
+                "submissionId": id.uuidString,
+                "recipe": first ? ["contentMode": "original"] : ["contentMode": "linked", "sourceURL": link]
+            ]
+            return try JSONSerialization.data(withJSONObject: [
+                "recipes": first ? [row] : [row, row],
+                "nextCursor": first ? cursor as Any : NSNull()
+            ])
+        }
+        XCTAssertEqual(requests, [nil, cursor])
+        XCTAssertEqual(links.map(\.id), [id])
+        XCTAssertEqual(links.first?.sourceURL.absoluteString, link)
+    }
+
+    func testMobileReviewRejectsRepeatedCursor() async throws {
+        var requests = 0
+        do {
+            _ = try await HarvestCloudSync.pendingMobileLinks { _ in
+                requests += 1
+                return Data(#"{"recipes":[],"nextCursor":"repeated"}"#.utf8)
+            }
+            XCTFail("Repeated cursor should not return an empty success.")
+        } catch MacServiceError.malformedResponse(_) {
+            XCTAssertEqual(requests, 2)
+        }
+    }
+}

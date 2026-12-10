@@ -127,13 +127,35 @@ enum HarvestCloudSync {
     }
 
     static func pendingMobileLinks() async throws -> [MobileLink] {
-        let data = try await mobileReviewRequest("", method: "GET")
-        let payload = try JSONDecoder().decode(MobileEnvelope.self, from: data)
-        return payload.recipes.compactMap { entry in
-            guard entry.recipe.contentMode == "linked", let link = entry.recipe.sourceURL,
-                  let page = LinkedSourcePolicy.pageURL(link) else { return nil }
-            return MobileLink(submissionId: entry.submissionId, sourceURL: page.url)
+        try await pendingMobileLinks { cursor in
+            try await mobileReviewRequest("", method: "GET", cursor: cursor)
         }
+    }
+
+    static func pendingMobileLinks(fetchPage: (String?) async throws -> Data) async throws -> [MobileLink] {
+        var cursor: String?
+        var seenCursors = Set<String>()
+        var seenLinks = Set<UUID>()
+        var links: [MobileLink] = []
+        // An empty filtered page can still have a continuation. Never mistake it
+        // for an empty inbox; stop a repeated or excessively long cursor chain.
+        for _ in 0..<20 {
+            try Task.checkCancellation()
+            let data = try await fetchPage(cursor)
+            let payload = try JSONDecoder().decode(MobileEnvelope.self, from: data)
+            for entry in payload.recipes {
+                guard entry.recipe.contentMode == "linked", let link = entry.recipe.sourceURL,
+                      let page = LinkedSourcePolicy.pageURL(link),
+                      seenLinks.insert(entry.submissionId).inserted else { continue }
+                links.append(MobileLink(submissionId: entry.submissionId, sourceURL: page.url))
+            }
+            guard let next = payload.nextCursor else { return links }
+            guard !next.isEmpty, next.utf8.count <= 128, seenCursors.insert(next).inserted else {
+                throw MacServiceError.malformedResponse("The mobile review inbox stopped paging.")
+            }
+            cursor = next
+        }
+        throw MacServiceError.malformedResponse("The mobile review inbox has more pages than can be shown in one refresh.")
     }
 
     static func confirmMobileLink(_ pending: MobileLink) async throws {
@@ -144,13 +166,20 @@ enum HarvestCloudSync {
         }
     }
 
-    private static func mobileReviewRequest(_ suffix: String, method: String) async throws -> Data {
+    private static func mobileReviewRequest(_ suffix: String, method: String, cursor: String? = nil) async throws -> Data {
         guard MacWorkerClient.isConfigured, let base = MacWorkerClient.endpoint,
               base.scheme == "https", base.user == nil, base.password == nil,
               base.query == nil, base.fragment == nil, let token = publisherToken() else {
             throw MacServiceError.invalidRequest("The Stocked catalogue publisher is not configured on this Mac.")
         }
-        let url = base.appendingPathComponent("recipes/contributions/review" + suffix)
+        guard var components = URLComponents(url: base.appendingPathComponent("recipes/contributions/review" + suffix),
+                                             resolvingAgainstBaseURL: false) else {
+            throw MacServiceError.invalidRequest("Invalid mobile review endpoint.")
+        }
+        if let cursor { components.queryItems = [URLQueryItem(name: "cursor", value: cursor)] }
+        guard let url = components.url else {
+            throw MacServiceError.invalidRequest("Invalid mobile review endpoint.")
+        }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
