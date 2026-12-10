@@ -144,12 +144,15 @@ final class MacLinkedSourceCatalogueTests: XCTestCase {
 
 extension MacLinkedSourceCatalogueTests {
     func testOutboxDrainsImportQueuedDuringActivePublish() async throws {
-        func draft(_ slug: String) -> RecipeDraft {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let photo = folder.appendingPathComponent("verified.jpg")
+        try F.jpeg(width: 800, height: 600).write(to: photo)
+        func draft(_ slug: String, photoPath: String? = nil) -> RecipeDraft {
             let url = "https://www.allrecipes.com/recipe/" + slug
             return RecipeDraft(title: slug, summary: "",
                 source: HarvestSource(url: url, canonicalURL: nil, host: "www.allrecipes.com",
                                       author: nil, attribution: "Allrecipes"),
-                image: nil,
+                image: RecipeImage(originalURL: "https://www.allrecipes.com/images/" + slug + ".jpg", localPath: photoPath),
                 ingredientSections: [IngredientSection(name: nil, items: ["flour", "water"].map {
                     IngredientItem(raw: $0, quantity: nil, quantityText: nil, unit: nil,
                                    name: $0, preparation: nil, notes: nil)
@@ -157,8 +160,10 @@ extension MacLinkedSourceCatalogueTests {
                 instructionSections: [InstructionSection(name: nil, steps: ["Mix."])],
                 servings: 2, parser: "fixture", sourceFingerprint: url)
         }
-        let first = draft("first-rolls")
-        let late = draft("late-rolls")
+        XCTAssertNil(HarvestCloudSync.verifiedLinkedPayload(for: draft("missing-photo")))
+        let first = draft("first-rolls", photoPath: photo.path)
+        let late = draft("late-rolls", photoPath: photo.path)
+        XCTAssertNotNil(HarvestCloudSync.verifiedLinkedPayload(for: first))
         let firstID = try XCTUnwrap(LinkedSourcePolicy.canonicalKey(first.source.url))
         let lateID = try XCTUnwrap(LinkedSourcePolicy.canonicalKey(late.source.url))
         let model = HarvestModel(pathsOverride: AppPaths.live(root: folder))

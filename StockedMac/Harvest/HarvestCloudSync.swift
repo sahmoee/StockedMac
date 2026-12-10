@@ -91,6 +91,94 @@ enum HarvestCloudSync {
         return row
     }
 
+    /// A linked record is not eligible for delivery until this importer has a cached,
+    /// meaningful photo from the publisher. Only metadata, never the photo, is sent.
+    static func verifiedLinkedPayload(for draft: RecipeDraft) -> [String: Any]? {
+        guard let row = linkedPayload(for: draft), let image = draft.image,
+              MacRecipeImagePolicy.isLikelyRecipeImageURL(image.originalURL, sourceURL: draft.source.url),
+              let path = image.localPath else { return nil }
+        let file = URL(fileURLWithPath: path)
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (4_097...12_000_000).contains(size), let data = try? Data(contentsOf: file),
+              MacRecipeImagePolicy.isVerifiedCatalogueImage(data) else { return nil }
+        return row
+    }
+
+    struct MobileLink: Decodable, Equatable, Identifiable, Sendable {
+        let submissionId: UUID
+        let sourceURL: URL
+        var id: UUID { submissionId }
+    }
+    private struct MobileEnvelope: Decodable {
+        struct Entry: Decodable {
+            struct Recipe: Decodable {
+                let contentMode: String?
+                let sourceURL: String?
+            }
+            let submissionId: UUID
+            let recipe: Recipe
+        }
+        let recipes: [Entry]
+        let nextCursor: String?
+    }
+    private struct MobileReceipt: Decodable {
+        let submissionId: UUID
+        let status: String
+    }
+
+    static func pendingMobileLinks() async throws -> [MobileLink] {
+        let data = try await mobileReviewRequest("", method: "GET")
+        let payload = try JSONDecoder().decode(MobileEnvelope.self, from: data)
+        return payload.recipes.compactMap { entry in
+            guard entry.recipe.contentMode == "linked", let link = entry.recipe.sourceURL,
+                  let page = LinkedSourcePolicy.pageURL(link) else { return nil }
+            return MobileLink(submissionId: entry.submissionId, sourceURL: page.url)
+        }
+    }
+
+    static func confirmMobileLink(_ pending: MobileLink) async throws {
+        let data = try await mobileReviewRequest("/" + pending.id.uuidString.lowercased() + "/confirm-linked", method: "POST")
+        let receipt = try JSONDecoder().decode(MobileReceipt.self, from: data)
+        guard receipt.submissionId == pending.id, receipt.status == "published" else {
+            throw MacServiceError.malformedResponse("The catalogue did not confirm the mobile import.")
+        }
+    }
+
+    private static func mobileReviewRequest(_ suffix: String, method: String) async throws -> Data {
+        guard MacWorkerClient.isConfigured, let base = MacWorkerClient.endpoint,
+              base.scheme == "https", base.user == nil, base.password == nil,
+              base.query == nil, base.fragment == nil, let token = publisherToken() else {
+            throw MacServiceError.invalidRequest("The Stocked catalogue publisher is not configured on this Mac.")
+        }
+        let url = base.appendingPathComponent("recipes/contributions/review" + suffix)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        MacBuildConfig.authorizeWorkerRequest(&request)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        let session = URLSession(configuration: configuration, delegate: CatalogueNoRedirects(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MacServiceError.malformedResponse("The catalogue did not respond.")
+        }
+        guard http.statusCode == 200 else { throw MacServiceError.httpStatus(http.statusCode, nil) }
+        guard http.mimeType == "application/json", http.expectedContentLength <= 128 * 1024 else {
+            throw MacServiceError.malformedResponse("Unexpected catalogue response.")
+        }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < 128 * 1024 else {
+                throw MacServiceError.malformedResponse("Catalogue response is too large.")
+            }
+            data.append(byte)
+        }
+        return data
+    }
+
     private static func pushLinkedRows(_ body: Data, base: URL, token: String) async throws -> Int {
         var request = URLRequest(url: base.appendingPathComponent("harvest/managed-linked-cache"))
         request.httpMethod = "POST"

@@ -1097,11 +1097,11 @@ final class HarvestModel {
             if isImporterWorkspace {
                 // Every complete recipe goes to the shared catalogue as a linked, credited row.
                 let draft = detail.recipe
-                if let row = HarvestCloudSync.linkedPayload(for: draft), let catalogueID = row["id"] as? String {
+                if let row = HarvestCloudSync.verifiedLinkedPayload(for: draft), let catalogueID = row["id"] as? String {
                     queueLinkedShare(draft.id, catalogueID: catalogueID)
                     message = "Sharing: \(draft.title)"
                 } else {
-                    saveImporterReview(draft.id, reason: "Not a complete recipe page (no ingredient list or steps found), so it was not shared.")
+                    saveImporterReview(draft.id, reason: "Not shared yet. A public recipe needs ingredients, directions and a verified photo.")
                     message = "Not shared: \(draft.title)"
                 }
             }
@@ -3358,11 +3358,17 @@ final class HarvestModel {
         loadLinkedShares()
         var added = 0
         for draft in recipes where linkedShares[draft.id] == nil {
-            guard let row = HarvestCloudSync.linkedPayload(for: draft), let catalogueID = row["id"] as? String else { continue }
+            guard let row = HarvestCloudSync.verifiedLinkedPayload(for: draft), let catalogueID = row["id"] as? String else { continue }
             linkedShares[draft.id] = LinkedShare(catalogueID: catalogueID, sharedAt: nil)
             added += 1
         }
         if added > 0 { saveLinkedShares() }
+    }
+
+    func hasDeliveredMobileLink(_ url: URL) -> Bool {
+        guard let key = LinkedSourcePolicy.canonicalKey(url.absoluteString),
+              linkedShares.values.contains(where: { $0.catalogueID == key && $0.sharedAt != nil }) else { return false }
+        return true
     }
 
     var pendingLinkedShareCount: Int { linkedShares.values.filter { $0.sharedAt == nil }.count }
@@ -3391,7 +3397,7 @@ final class HarvestModel {
                 var seen = Set<String>()
                 for (id, share) in chunk {
                     guard let draft = recipes.first(where: { $0.id == id }),
-                          let row = HarvestCloudSync.linkedPayload(for: draft),
+                          let row = HarvestCloudSync.verifiedLinkedPayload(for: draft),
                           row["id"] as? String == share.catalogueID else {
                         linkedShares[id] = nil   // removed or no longer a complete recipe
                         continue

@@ -44,6 +44,9 @@ struct MacImporterView: View {
     @State private var siteMessage = ""
     @State private var report: DiscoveryReport?
     @State private var detail: RecipeDraft?
+    @State private var mobileLinks: [HarvestCloudSync.MobileLink] = []
+    @State private var checkingMobileLinks = false
+    @State private var mobileLinkMessage = ""
 
     private var ids: [String] { savedIDs.split(separator: "\n").map(String.init) }
     private var sites: [SourceProfile] {
@@ -553,11 +556,37 @@ struct MacImporterView: View {
                 Text("The first link needs review. Use a public HTTPS recipe address without extra parameters, or move a different recipe to the front.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if harvest.queuedURLs.isEmpty && harvest.lastFailures.isEmpty && unresolvedRecipes.isEmpty {
+            HStack {
+                Button("Check iPhone and iPad Imports", systemImage: "iphone.and.arrow.forward") {
+                    Task { await refreshMobileLinks() }
+                }
+                .disabled(checkingMobileLinks)
+                if !mobileLinkMessage.isEmpty {
+                    Text(mobileLinkMessage).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if harvest.queuedURLs.isEmpty && harvest.lastFailures.isEmpty && unresolvedRecipes.isEmpty && mobileLinks.isEmpty {
                 ContentUnavailableView("Your Queue Is Empty", systemImage: "tray", description: Text("Select recipes from Sites or paste a recipe URL here."))
                     .accessibilityIdentifier("importer-queue-empty")
             } else {
                 List {
+                    if !mobileLinks.isEmpty {
+                        Section("Submitted from iPhone or iPad") {
+                            ForEach(mobileLinks) { pending in
+                                HStack {
+                                    Text(pending.sourceURL.absoluteString).lineLimit(1)
+                                    Spacer()
+                                    if harvest.hasDeliveredMobileLink(pending.sourceURL) {
+                                        Button("Confirm Shared") { Task { await confirmMobileLink(pending) } }
+                                            .disabled(checkingMobileLinks)
+                                    } else {
+                                        Button("Add to Queue") { harvest.appendImportURLs([pending.sourceURL.absoluteString]) }
+                                            .disabled(working || queued.contains(pending.sourceURL.absoluteString))
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !harvest.queuedURLs.isEmpty {
                         Section("\(harvest.queuedURLs.count) Waiting") {
                             ForEach(harvest.queuedURLs, id: \.self) { url in
@@ -760,6 +789,33 @@ struct MacImporterView: View {
                 }.listStyle(.inset)
             }
         }.padding(24)
+    }
+
+    @MainActor
+    private func refreshMobileLinks() async {
+        guard !checkingMobileLinks else { return }
+        checkingMobileLinks = true
+        defer { checkingMobileLinks = false }
+        do {
+            mobileLinks = try await HarvestCloudSync.pendingMobileLinks()
+            mobileLinkMessage = mobileLinks.isEmpty ? "No public links are waiting." : ""
+        } catch {
+            mobileLinkMessage = "Couldn’t check mobile submissions. Try again."
+        }
+    }
+
+    @MainActor
+    private func confirmMobileLink(_ pending: HarvestCloudSync.MobileLink) async {
+        guard !checkingMobileLinks, harvest.hasDeliveredMobileLink(pending.sourceURL) else { return }
+        checkingMobileLinks = true
+        defer { checkingMobileLinks = false }
+        do {
+            try await HarvestCloudSync.confirmMobileLink(pending)
+            mobileLinks.removeAll { $0.id == pending.id }
+            mobileLinkMessage = "Confirmed in the shared catalogue."
+        } catch {
+            mobileLinkMessage = "Not confirmed yet. Retry after catalogue delivery."
+        }
     }
 
     private func recipeDetails(_ recipe: RecipeDraft) -> some View {
