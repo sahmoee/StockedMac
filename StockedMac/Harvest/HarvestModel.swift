@@ -423,11 +423,13 @@ final class HarvestModel {
                     try loadImporterShares()
                     loadImporterLinkFailures()
                     retryImporterShares()
-                    queueExistingImportsForCatalogue()
-                    publishLinkedShares()
                 } catch {
-                    cloudSyncStatus = "Could not read shared catalogue approvals. No recipes were shared."
+                    cloudSyncStatus = "Could not read earlier catalogue review records."
                 }
+                // The linked queue does not use those older approval records.
+                // Damage to one store must not strand new public-source imports.
+                queueExistingImportsForCatalogue()
+                publishLinkedShares()
             } else {
                 startServerInboxConsumer()
             }
@@ -3344,7 +3346,7 @@ final class HarvestModel {
         catch { cloudSyncStatus = "Could not save the shared catalogue outbox: \(error.localizedDescription)" }
     }
 
-    private func queueLinkedShare(_ id: UUID, catalogueID: String) {
+    func queueLinkedShare(_ id: UUID, catalogueID: String) {
         loadLinkedShares()
         guard linkedShares[id]?.catalogueID != catalogueID else { return }
         linkedShares[id] = LinkedShare(catalogueID: catalogueID, sharedAt: nil)
@@ -3368,22 +3370,24 @@ final class HarvestModel {
     func publishLinkedShares() {
         loadLinkedShares()
         guard isImporterWorkspace || linkedPublisherOverride != nil, !isPublishingLinked else { return }
-        let pending = linkedShares.filter { $0.value.sharedAt == nil }.sorted { $0.key.uuidString < $1.key.uuidString }
-        guard !pending.isEmpty else { return }
+        let pendingCount = pendingLinkedShareCount
+        guard pendingCount > 0 else { return }
         guard let publisher = linkedPublisherOverride ?? HarvestCloudSync.configuredLinkedPublisher() else {
-            cloudSyncStatus = "\(pending.count) recipe\(pending.count == 1 ? "" : "s") waiting for the shared catalogue. Catalogue delivery is not configured on this Mac."
+            cloudSyncStatus = "\(pendingCount) recipe\(pendingCount == 1 ? "" : "s") waiting for the shared catalogue. Catalogue delivery is not configured on this Mac."
             return
         }
         isPublishingLinked = true
         Task {
             defer { isPublishingLinked = false }
             var added = 0, delivered = 0
-            var index = 0
-            while index < pending.count {
-                let chunk = Array(pending[index..<min(index + 50, pending.count)])
-                index += 50
+            while !Task.isCancelled {
+                // Re-read the outbox after each response. An import can finish while the
+                // single publisher is awaiting the Worker, so a snapshot can miss arrivals.
+                let chunk = linkedShares.filter { $0.value.sharedAt == nil }
+                    .sorted { $0.key.uuidString < $1.key.uuidString }.prefix(50)
+                guard !chunk.isEmpty else { break }
                 var rows: [[String: Any]] = []
-                var ids: [UUID] = []
+                var ids: [(UUID, String)] = []
                 var seen = Set<String>()
                 for (id, share) in chunk {
                     guard let draft = recipes.first(where: { $0.id == id }),
@@ -3392,7 +3396,7 @@ final class HarvestModel {
                         linkedShares[id] = nil   // removed or no longer a complete recipe
                         continue
                     }
-                    ids.append(id)
+                    ids.append((id, share.catalogueID))
                     // Two imports of one page share one catalogue id; send it once.
                     if seen.insert(share.catalogueID).inserted { rows.append(row) }
                 }
@@ -3401,8 +3405,10 @@ final class HarvestModel {
                     let body = try JSONSerialization.data(withJSONObject: ["schemaVersion": 2, "recipes": rows], options: [.sortedKeys])
                     added += try await publisher(body)
                     let now = Date()
-                    for id in ids { linkedShares[id]?.sharedAt = now }
-                    delivered += ids.count
+                    for (id, catalogueID) in ids where linkedShares[id]?.catalogueID == catalogueID {
+                        linkedShares[id]?.sharedAt = now
+                        delivered += 1
+                    }
                     saveLinkedShares()
                 } catch {
                     saveLinkedShares()

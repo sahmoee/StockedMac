@@ -140,3 +140,48 @@ final class MacLinkedSourceCatalogueTests: XCTestCase {
         XCTAssertEqual(HarvestCloudSync.linkedPayload(for: foodNetwork)?["attribution"] as? String, "Food Network")
     }
 }
+
+
+extension MacLinkedSourceCatalogueTests {
+    func testOutboxDrainsImportQueuedDuringActivePublish() async throws {
+        func draft(_ slug: String) -> RecipeDraft {
+            let url = "https://www.allrecipes.com/recipe/" + slug
+            return RecipeDraft(title: slug, summary: "",
+                source: HarvestSource(url: url, canonicalURL: nil, host: "www.allrecipes.com",
+                                      author: nil, attribution: "Allrecipes"),
+                image: nil,
+                ingredientSections: [IngredientSection(name: nil, items: ["flour", "water"].map {
+                    IngredientItem(raw: $0, quantity: nil, quantityText: nil, unit: nil,
+                                   name: $0, preparation: nil, notes: nil)
+                })],
+                instructionSections: [InstructionSection(name: nil, steps: ["Mix."])],
+                servings: 2, parser: "fixture", sourceFingerprint: url)
+        }
+        let first = draft("first-rolls")
+        let late = draft("late-rolls")
+        let firstID = try XCTUnwrap(LinkedSourcePolicy.canonicalKey(first.source.url))
+        let lateID = try XCTUnwrap(LinkedSourcePolicy.canonicalKey(late.source.url))
+        let model = HarvestModel(pathsOverride: AppPaths.live(root: folder))
+        model.recipes = [first]
+        model.queueLinkedShare(first.id, catalogueID: firstID)
+        var sent: [String] = []
+        let drained = expectation(description: "second import is sent by the running publisher")
+        model.linkedPublisherOverride = { [weak model] body in
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let rows = try XCTUnwrap(payload["recipes"] as? [[String: Any]])
+            sent += rows.compactMap { $0["id"] as? String }
+            if sent.count == 1, let model {
+                model.recipes.append(late)
+                model.queueLinkedShare(late.id, catalogueID: lateID)
+                model.publishLinkedShares()
+            } else {
+                drained.fulfill()
+            }
+            return rows.count
+        }
+        model.publishLinkedShares()
+        await fulfillment(of: [drained], timeout: 3)
+        XCTAssertEqual(sent, [firstID, lateID])
+        XCTAssertEqual(model.pendingLinkedShareCount, 0)
+    }
+}
