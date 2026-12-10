@@ -287,6 +287,7 @@ struct MacImporterView: View {
             return
         }
         do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+        sharedCatalogue.noteLinkedSearch(query)
         let snapshot = sharedCatalogue.catalogueRecipes
         let filtering = Task.detached(priority: .utility) { () -> [MacApprovedCatalogueRecipe] in
             Self.matchingCatalogueRecipes(snapshot, query: query)
@@ -713,11 +714,13 @@ struct MacImporterView: View {
                 }
                 if let address = recipe.sourceURL, let link = CooklangFederationPolicy.publicURL(address) {
                     Link("View Original Source", destination: link)
+                    if entry.linkedLocal != true {
                     Button("Queue Source for Review") {
                         harvest.appendImportURLs([link.absoluteString])
                         sharedDetail = nil
                         step = .queue
                     }.disabled(queued.contains(link.absoluteString))
+                    }
                 }
                 Button("Done") { sharedDetail = nil }.keyboardShortcut(.cancelAction)
             }.frame(maxWidth: .infinity, alignment: .leading)

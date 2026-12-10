@@ -12,6 +12,8 @@
 		8208948A711F5F265B64348A /* SharedPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 494F65421A8CBE3ED7EA1FBB /* SharedPresentationTests.swift */; };
 		9AD6DF15EBE81D06964A6368 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FDF02C4B88E9AD0486AE3885 /* Cocoa.framework */; };
 		C83491F92C3C46CBDB9D31A0 /* SowensTestSupport in Frameworks */ = {isa = PBXBuildFile; productRef = 7967F31AEA0A6FE7F5870697 /* SowensTestSupport */; };
+		A1C0FFEE0000000000000001 /* LinkedSourceCompletionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0FFEE0000000000000002 /* LinkedSourceCompletionTests.swift */; };
+		A1C0FFEE0000000000000003 /* MacLinkedSourceCatalogueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0FFEE0000000000000004 /* MacLinkedSourceCatalogueTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -31,6 +33,8 @@
 		7C0000000000000000000010 /* BuildDefaults.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = BuildDefaults.xcconfig; sourceTree = "<group>"; };
 		7C0000000000000000000011 /* Secrets.example.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Secrets.example.xcconfig; sourceTree = "<group>"; };
 		FDF02C4B88E9AD0486AE3885 /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.0.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
+		A1C0FFEE0000000000000002 /* LinkedSourceCompletionTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LinkedSourceCompletionTests.swift; sourceTree = "<group>"; };
+		A1C0FFEE0000000000000004 /* MacLinkedSourceCatalogueTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacLinkedSourceCatalogueTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -81,6 +85,8 @@
 			isa = PBXGroup;
 			children = (
 				494F65421A8CBE3ED7EA1FBB /* SharedPresentationTests.swift */,
+				A1C0FFEE0000000000000004 /* MacLinkedSourceCatalogueTests.swift */,
+				A1C0FFEE0000000000000002 /* LinkedSourceCompletionTests.swift */,
 			);
 			name = PresentationTests;
 			path = PresentationTests;
@@ -232,6 +238,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				8208948A711F5F265B64348A /* SharedPresentationTests.swift in Sources */,
+				A1C0FFEE0000000000000003 /* MacLinkedSourceCatalogueTests.swift in Sources */,
+				A1C0FFEE0000000000000001 /* LinkedSourceCompletionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

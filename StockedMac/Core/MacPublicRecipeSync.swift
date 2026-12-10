@@ -5,7 +5,7 @@ import Observation
 /// saved recipes. Old local/legacy rows are left untouched and never presented here.
 @MainActor @Observable
 final class MacPublicRecipeSync {
-    static let shared = MacPublicRecipeSync()
+    static let shared = MacPublicRecipeSync(linked: .shared)
     private(set) var isSyncing = false
     private(set) var status = "Shared catalogue not yet refreshed"
     private(set) var lastCompleteCount: Int?
@@ -19,7 +19,11 @@ final class MacPublicRecipeSync {
         let committed: Bool
         let revision: String?
         let count: Int
+        let linkedGeneration: Int
     }
+    /// Linked rows completed on this Mac from the publisher page (separate local store).
+    @ObservationIgnored private let linked: MacLinkedSourceCatalogue?
+    @ObservationIgnored private var linkedGeneration = 0
     @ObservationIgnored private var visibleKey: VisibleKey?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var loaded = false
@@ -31,16 +35,24 @@ final class MacPublicRecipeSync {
 
     init(cacheURL: URL? = MacApprovedCatalogueTransport.defaultCacheURL,
          pageDelay: Duration = .milliseconds(750),
-         fetch: @escaping @Sendable (URLRequest) async throws -> Data = { try await MacApprovedCatalogueTransport.read($0) }) {
+         fetch: @escaping @Sendable (URLRequest) async throws -> Data = { try await MacApprovedCatalogueTransport.read($0) },
+         linked: MacLinkedSourceCatalogue? = nil) {
+        self.linked = linked
         self.cacheURL = cacheURL
         self.pageDelay = pageDelay
         self.fetch = fetch
+        linked?.onChange = { [weak self] in
+            guard let self else { return }
+            self.linkedGeneration &+= 1
+            self.showSnapshot()
+        }
     }
 
     func start(store _: MacKitchenStore) {
         guard loop == nil else { return }
         loop = Task { [weak self] in
             await self?.restoreIfNeeded()
+            await self?.linked?.reload()
             do { try await Task.sleep(for: .seconds(20)) } catch { return }
             while !Task.isCancelled {
                 guard let self else { return }
@@ -51,6 +63,9 @@ final class MacPublicRecipeSync {
             }
         }
     }
+
+    /// A Shared Catalogue search may complete a couple of matching linked rows on this Mac.
+    func noteLinkedSearch(_ query: String) { linked?.noteSearch(query) }
 
     // Retain the callers' existing API, but never read or mutate their private store.
     func refresh(store _: MacKitchenStore, maxPages: Int = 4, force: Bool = false) async {
@@ -76,10 +91,12 @@ final class MacPublicRecipeSync {
         let rows = cache.committed?.rows ?? cache.pending?.rows ?? [:]
         let key = VisibleKey(committed: cache.committed != nil,
                              revision: cache.committed?.revision ?? cache.pending?.revision,
-                             count: rows.count)
+                             count: rows.count, linkedGeneration: linkedGeneration)
         if key != visibleKey {
             visibleKey = key
-            catalogueRecipes = rows.values.sorted { $0.catalogueID < $1.catalogueID }
+            // An approved original always wins over a locally completed linked row.
+            let completed = (linked?.completed ?? []).filter { rows[$0.catalogueID] == nil }
+            catalogueRecipes = (Array(rows.values) + completed).sorted { $0.catalogueID < $1.catalogueID }
             catalogueGeneration &+= 1
         }
         lastCompleteCount = cache.committed?.rows.count
@@ -120,6 +137,7 @@ final class MacPublicRecipeSync {
             // Any valid tombstone removes an already-visible cache row immediately,
             // even if another page fails before the new snapshot can commit.
             changed = cache.withdraw(head.withdrawn) || changed
+            await linked?.observe(withdrawn: head.withdrawn, approvedIDs: head.entries.map(\.catalogueID))
             if changed { showSnapshot() }
             if cache.committed?.revision == head.revision,
                cache.committed != nil, cache.pending == nil, !force {
@@ -139,6 +157,7 @@ final class MacPublicRecipeSync {
                 let next = if let cursor = walk.cursor { try await page(after: cursor) } else { head }
                 pagesLoaded += 1
                 changed = cache.withdraw(next.withdrawn) || changed
+                await linked?.observe(withdrawn: next.withdrawn, approvedIDs: next.entries.map(\.catalogueID))
                 if changed, !next.withdrawn.isEmpty { showSnapshot() }
                 guard next.revision == walk.revision else {
                     cache.pending = nil
@@ -151,6 +170,7 @@ final class MacPublicRecipeSync {
                 try await Task.sleep(for: pageDelay)
             }
             if changed { try await saveCache() }
+            linked?.refreshIfStale()
             showSnapshot()
         } catch {
             // A failed page never replaces the committed snapshot, but successfully
@@ -166,6 +186,8 @@ nonisolated struct MacApprovedCatalogueRecipe: Identifiable, Codable, Sendable {
     let catalogueID: String
     let recipe: UserRecipe
     let totalTime: String?
+    /// True for a linked row completed on this Mac; never cached, queued or shared.
+    var linkedLocal: Bool? = nil
     var id: String { catalogueID }
 }
 
