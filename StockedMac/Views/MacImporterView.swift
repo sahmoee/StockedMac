@@ -714,7 +714,6 @@ struct MacImporterView: View {
                     Text("\(step.offset + 1). \(step.element)")
                 }
                 if let address = recipe.sourceURL, let link = CooklangFederationPolicy.publicURL(address) {
-                    Link("View Original Source", destination: link)
                     if entry.linkedLocal != true {
                     Button("Queue Source for Review") {
                         harvest.appendImportURLs([link.absoluteString])
