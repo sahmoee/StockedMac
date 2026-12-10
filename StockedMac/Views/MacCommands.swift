@@ -89,6 +89,10 @@ struct MacCommands: Commands {
                 .keyboardShortcut("k", modifiers: .command)
         }
 
+        CommandMenu("Harvest") {
+            Toggle("Pause While on Battery", isOn: Binding(get: { HarvestPowerPolicy.isEnabled }, set: { HarvestPowerPolicy.isEnabled = $0 }))
+        }
+
         CommandMenu("View") {
             Picker("Recipe view", selection: Binding(
                 get: { desktop.recipeMode },

@@ -144,6 +144,9 @@ final class HarvestModel {
     /// One switch that parks every network request (browsing, imports, image
     /// downloads). Nothing is cancelled; Resume continues where work stopped.
     var isPaused = false
+    /// True while the run is paused only because the Mac switched to battery.
+    private(set) var pausedForBattery = false
+    @ObservationIgnored private let powerPolicy = HarvestPowerPolicy()
     var isBulkVerifying = false
     var bulkVerifyProgress: ImportProgress = .idle
     var isCloudSyncing = false
@@ -375,6 +378,8 @@ final class HarvestModel {
         hasStarted = true
         isImporterWorkspace = importerWorkspace
         self.importerPublisher = importerPublisher
+
+        powerPolicy.start { [weak self] onBattery in self?.powerChanged(onBattery: onBattery) }
 
         if let storageWarning {
             log(.warning, storageWarning)
@@ -3012,10 +3017,26 @@ final class HarvestModel {
 
     // MARK: - Build 91: pause / verify / images / cloud / sessions
 
+    private var isWorking: Bool { isImporting || isDiscovering || isBulkVerifying }
+
+    /// Pause on battery, resume on power, but never resume a pause the person chose.
+    func powerChanged(onBattery: Bool) {
+        if onBattery, HarvestPowerPolicy.isEnabled, isWorking, !isPaused {
+            togglePause()
+            pausedForBattery = true
+            log(.info, "Paused while on battery power. Harvest resumes when the Mac is plugged in.")
+        } else if !onBattery, pausedForBattery {
+            pausedForBattery = false
+            if isPaused { togglePause() }
+            log(.info, "Power connected. Harvest resumed.")
+        }
+    }
+
     /// Parks every new network request. Requests already in flight finish; nothing
     /// is cancelled, so Resume continues the run exactly where it stopped.
     func togglePause() {
         isPaused.toggle()
+        if !isPaused { pausedForBattery = false }
         let paused = isPaused
         let gate = pauseGate
         Task {
