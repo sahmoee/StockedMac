@@ -81,12 +81,19 @@ final class MacLinkedSourceCatalogueTests: XCTestCase {
             XCTAssertNil(request.value(forHTTPHeaderField: "X-Stocked-Key"))
         }
 
+        // Browsing the Shared Catalogue completes the remaining due row.
+        sync.noteLinkedBrowse()
+        await linked.waitForCompletion()
+        XCTAssertEqual(sync.catalogueRecipes.count, 3)
+        sync.noteLinkedSearch("rolls")
+        await linked.waitForCompletion()
+
         // A managed tombstone on the approved route removes the completed recipe and its photo.
         let withdrawnID = entry.catalogueID
         approved.value = Self.approvedPage(withdrawn: [withdrawnID])
         await sync.refresh(store: kitchen, force: true)
         XCTAssertFalse(sync.catalogueRecipes.contains { $0.catalogueID == withdrawnID })
-        XCTAssertEqual(sync.catalogueRecipes.count, 1)
+        XCTAssertEqual(sync.catalogueRecipes.count, 2)
         let photo = linked.store.photoFile(for: withdrawnID)
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(photo).path))
     }

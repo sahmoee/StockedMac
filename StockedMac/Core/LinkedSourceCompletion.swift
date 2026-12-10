@@ -7,12 +7,14 @@
 // `/stocked/harvest/linked-recipes` (catalogueKind "managed-linked-v1"), which uses the same
 // id space, cursor contract and tombstones as `/stocked/harvest/approved-recipes`.
 //
-// A linked row is never shown by itself. When a person searches and a linked row matches,
-// this device may read that one publisher page (validated host, https, no cookies, no
-// credentials, no cache, bounded size and time, at most a couple of pages per search), take
-// the directions and photo from its schema.org Recipe data, verify the photo decodes as a
-// real image, and keep the result in its own local store. Only then does the recipe appear,
-// like any other, with the publisher credited and its optional source link.
+// A linked row is never shown by itself. This device fills it in by reading that one
+// publisher page (validated host, https, no cookies, no credentials, no cache, bounded size
+// and time), taking the directions and photo from its schema.org Recipe data, verifying the
+// photo decodes as a real image, and keeping the result in its own local store. Only then does
+// the recipe appear, like any other, with the publisher credited and its optional source link.
+// Fill-in happens three ways, each bounded: a search completes up to 2 matches; browsing the
+// catalogue completes up to 4 more; and a slow background fill (one page per interval) runs
+// only while the device is on unmetered Wi-Fi/Ethernet, on power, and not in Low Power Mode.
 //
 // Storage is separate from everything else: not the approved-originals cache, not the
 // recipe database, not household sync, not iCloud backups (excluded from backup). Managed
@@ -26,6 +28,7 @@ import Foundation
 import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
+import Network
 
 // MARK: - Policy
 
@@ -517,20 +520,21 @@ actor LinkedSourceStore {
     func row(_ id: String) -> LinkedCatalogueRow? { loadIfNeeded(); return state.rows[id] }
     func rowCount() -> Int { loadIfNeeded(); return state.rows.count }
 
-    /// Linked rows that match the query and may be read now: not completed, not approved, not
-    /// withdrawn, not given up on, and past their retry time.
-    func dueCandidates(matching query: String, limit: Int, now: Date = Date()) -> [LinkedCatalogueRow] {
+    /// Linked rows that may be read now (any row when `query` is nil): not completed, not
+    /// approved, not withdrawn, not given up on, and past their retry time.
+    func dueCandidates(matching query: String?, limit: Int, now: Date = Date()) -> [LinkedCatalogueRow] {
         loadIfNeeded()
         guard limit > 0 else { return [] }
+        let query = query ?? ""
         return state.rows.values
             .filter { row in
                 state.completed[row.id] == nil && !state.approved.contains(row.id) && !state.tombstones.contains(row.id)
                     && (state.attempts[row.id].map { !$0.terminal && $0.nextAt <= now } ?? true)
-                    && row.matches(query)
+                    && (query.isEmpty || row.matches(query))
             }
             .sorted { a, b in
                 let q = query.lowercased()
-                let pa = a.title.lowercased().hasPrefix(q), pb = b.title.lowercased().hasPrefix(q)
+                let pa = !q.isEmpty && a.title.lowercased().hasPrefix(q), pb = !q.isEmpty && b.title.lowercased().hasPrefix(q)
                 return pa != pb ? pa : a.title < b.title
             }
             .prefix(limit).map { $0 }
@@ -701,5 +705,73 @@ nonisolated enum LinkedCatalogueWalker {
             try await Task.sleep(for: pageDelay)
         }
         throw URLError(.dataLengthExceedsMaximum)
+    }
+}
+
+// MARK: - Fill-in scheduling (browse budget + slow background fill)
+
+/// Current network path, kept up to date by NWPathMonitor. "Unmetered" means satisfied, not
+/// expensive (cellular/hotspot), not constrained (Low Data Mode), over Wi-Fi or wired Ethernet.
+nonisolated final class LinkedNetworkMonitor: @unchecked Sendable {
+    static let shared = LinkedNetworkMonitor()
+    private let monitor = NWPathMonitor()
+    private let lock = NSLock()
+    private var unmetered = false
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let ok = path.status == .satisfied && !path.isExpensive && !path.isConstrained
+                && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+            self?.lock.withLock { self?.unmetered = ok }
+        }
+        monitor.start(queue: DispatchQueue(label: "stocked.linked.network", qos: .utility))
+    }
+
+    var isUnmetered: Bool { lock.withLock { unmetered } }
+}
+
+/// One page per `interval`, only while `conditions()` holds, until nothing is due. Stops itself
+/// when the store has nothing left to fill and can be restarted when new metadata arrives.
+actor LinkedBackgroundFill {
+    private let store: LinkedSourceStore
+    private let completer: LinkedSourceCompleter
+    private let interval: Duration
+    private let conditions: @Sendable () async -> Bool
+    private var task: Task<Void, Never>?
+    private(set) var completedCount = 0
+    var onCompleted: (@Sendable (String) async -> Void)?
+
+    init(store: LinkedSourceStore, completer: LinkedSourceCompleter, interval: Duration = .seconds(30),
+         conditions: @escaping @Sendable () async -> Bool) {
+        self.store = store
+        self.completer = completer
+        self.interval = interval
+        self.conditions = conditions
+    }
+
+    func setOnCompleted(_ handler: @escaping @Sendable (String) async -> Void) { onCompleted = handler }
+    var isRunning: Bool { task != nil }
+
+    func start() {
+        guard task == nil else { return }
+        task = Task { [weak self] in
+            await self?.run()
+        }
+    }
+
+    func stop() { task?.cancel(); task = nil }
+
+    private func run() async {
+        defer { task = nil }
+        while !Task.isCancelled {
+            if await conditions() {
+                let due = await store.dueCandidates(matching: nil, limit: 1)
+                guard let row = due.first else { return }
+                let done = await completer.complete([row])
+                completedCount += done.count
+                if let id = done.first, let onCompleted { await onCompleted(id) }
+            }
+            do { try await Task.sleep(for: interval) } catch { return }
+        }
     }
 }

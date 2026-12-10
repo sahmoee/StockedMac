@@ -281,6 +281,7 @@ struct MacImporterView: View {
         guard step == .shared else { return }
         let query = sharedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.isEmpty {
+            sharedCatalogue.noteLinkedBrowse()
             sharedMatches = []
             sharedAppliedQuery = ""
             sharedVisibleLimit = 80
@@ -675,7 +676,7 @@ struct MacImporterView: View {
                     }.buttonStyle(.plain)
                 }.listStyle(.inset)
                 if visible.count > sharedVisibleLimit {
-                    Button("Show More") { sharedVisibleLimit += 80 }
+                    Button("Show More") { sharedVisibleLimit += 80; sharedCatalogue.noteLinkedBrowse() }
                     Text("Showing \(min(sharedVisibleLimit, visible.count)) of \(visible.count)")
                         .font(.caption).foregroundStyle(.secondary)
                 }

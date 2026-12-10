@@ -50,6 +50,7 @@ final class MacPublicRecipeSync {
 
     func start(store _: MacKitchenStore) {
         guard loop == nil else { return }
+        linked?.startBackgroundFill()
         loop = Task { [weak self] in
             await self?.restoreIfNeeded()
             await self?.linked?.reload()
@@ -66,6 +67,8 @@ final class MacPublicRecipeSync {
 
     /// A Shared Catalogue search may complete a couple of matching linked rows on this Mac.
     func noteLinkedSearch(_ query: String) { linked?.noteSearch(query) }
+    /// Browsing the Shared Catalogue may complete a few more linked rows on this Mac.
+    func noteLinkedBrowse() { linked?.noteBrowse() }
 
     // Retain the callers' existing API, but never read or mutate their private store.
     func refresh(store _: MacKitchenStore, maxPages: Int = 4, force: Bool = false) async {

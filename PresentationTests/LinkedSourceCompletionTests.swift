@@ -266,6 +266,40 @@ final class LinkedSourceCompletionTests: XCTestCase {
         XCTAssertTrue(later.isEmpty)
     }
 
+    func testBackgroundFillRunsOnlyWhenAllowedAndStopsWhenNothingIsDue() async throws {
+        let rows = (1...3).map { n -> String in
+            let url = "https://www.foodnetwork.com/recipes/rolls-\(n)"
+            return Self.row(id: LinkedSourcePolicy.canonicalKey(url)!, source: url)
+        }
+        let store = try await seededStore(rows)
+        let fake = FakePublisher()
+        for n in 1...3 {
+            let image = "https://food.fnr.sndimg.com/rolls-\(n).jpg"
+            fake.set("https://www.foodnetwork.com/recipes/rolls-\(n)", .init(data: Data(Self.publisherHTML(image: image).utf8)))
+            fake.set(image, .init(mime: "image/jpeg", data: Self.jpeg(width: 700, height: 700)))
+        }
+        let completer = LinkedSourceCompleter(store: store, fetch: fake.fetch, spacing: .zero)
+
+        final class Gate: @unchecked Sendable { var open = false }
+        let gate = Gate()
+        let fill = LinkedBackgroundFill(store: store, completer: completer, interval: .milliseconds(20),
+                                        conditions: { gate.open })
+        await fill.start()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(fake.urls.isEmpty, "metered network, battery or Low Power Mode: nothing is read")
+
+        gate.open = true
+        for _ in 0..<100 {
+            guard await fill.isRunning else { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let running = await fill.isRunning
+        XCTAssertFalse(running, "stops by itself once nothing is due")
+        let completed = await store.completedRecipes()
+        XCTAssertEqual(completed.count, 3)
+        XCTAssertEqual(fake.urls.filter { $0.contains("www.foodnetwork.com") }.count, 3, "one page per row, no repeats")
+    }
+
     // MARK: Withdrawals and separation
 
     func testWithdrawalDeletesContentAndCannotBeResurrected() async throws {
