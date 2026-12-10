@@ -44,8 +44,6 @@ struct MacImporterView: View {
     @State private var siteMessage = ""
     @State private var report: DiscoveryReport?
     @State private var detail: RecipeDraft?
-    @State private var sharePermissionConfirmed = false
-    @State private var rightsReference = ""
 
     private var ids: [String] { savedIDs.split(separator: "\n").map(String.init) }
     private var sites: [SourceProfile] {
@@ -592,9 +590,12 @@ struct MacImporterView: View {
                         }
                     }
                     if !unresolvedRecipes.isEmpty {
-                        Section("Review & Delivery") {
+                        Section("Not in the Shared Catalogue Yet") {
+                            if harvest.pendingLinkedShareCount > 0 {
+                                Button("Send \(harvest.pendingLinkedShareCount) Waiting Recipes Now") { harvest.publishLinkedShares() }
+                            }
                             ForEach(unresolvedRecipes) { recipe in
-                                let reason = harvest.importerShares[recipe.id]?.reviewReason ?? "Approved. Waiting for catalogue delivery."
+                                let reason = catalogueStatus(recipe)
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(recipe.title).fontWeight(.medium)
@@ -614,11 +615,19 @@ struct MacImporterView: View {
         }.padding(24)
     }
 
+    /// Imports that are not in the shared catalogue yet: waiting to send, or not a complete recipe.
     private var unresolvedRecipes: [RecipeDraft] {
         harvest.recipes.filter { recipe in
-            guard let share = harvest.importerShares[recipe.id] else { return false }
-            return share.sharedAt == nil
+            if let linked = harvest.linkedShares[recipe.id] { return linked.sharedAt == nil }
+            return harvest.importerShares[recipe.id].map { $0.sharedAt == nil } ?? false
         }
+    }
+
+    private func catalogueStatus(_ recipe: RecipeDraft) -> String {
+        if let linked = harvest.linkedShares[recipe.id] {
+            return linked.sharedAt == nil ? "Waiting to send to the shared catalogue." : "In the shared catalogue."
+        }
+        return harvest.importerShares[recipe.id]?.reviewReason ?? "Not shared."
     }
 
     private var completedRecipes: [RecipeDraft] {
@@ -627,8 +636,6 @@ struct MacImporterView: View {
     }
 
     private func openRecipe(_ recipe: RecipeDraft) {
-        sharePermissionConfirmed = false
-        rightsReference = harvest.importerShares[recipe.id]?.rightsReference ?? ""
         detail = recipe
     }
 
@@ -731,7 +738,7 @@ struct MacImporterView: View {
     private var importedPage: some View {
         Group {
             if completedRecipes.isEmpty {
-                ContentUnavailableView("No Published Recipes Yet", systemImage: "book", description: Text("Recipes appear here after catalogue delivery. See Queue for review or delivery status."))
+                ContentUnavailableView("No Shared Recipes Yet", systemImage: "book", description: Text("Imported recipes appear here once they are in the shared catalogue."))
             } else {
                 List {
                     ForEach(completedRecipes) { recipe in
@@ -745,7 +752,8 @@ struct MacImporterView: View {
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.buttonStyle(.plain)
                             Spacer()
-                            Text(harvest.importerShares[recipe.id]?.sharedAt != nil ? "Published" : "Existing Recipe")
+                            Text(harvest.linkedShares[recipe.id]?.sharedAt != nil || harvest.importerShares[recipe.id]?.sharedAt != nil
+                                 ? "Shared" : "Not Shared")
                                 .font(.caption).foregroundStyle(.secondary)
                         }.padding(.vertical, 4)
                     }
@@ -783,29 +791,14 @@ struct MacImporterView: View {
                 ForEach(Array(recipe.warnings.enumerated()), id: \.offset) { _, warning in
                     Label(warning, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
                 }
-                if let issue = harvest.importerShares[recipe.id]?.reviewReason {
-                    Label(issue, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
-                }
-                if harvest.importerShares[recipe.id]?.sharedAt == nil {
-                  DisclosureGroup("Publish to Shared Catalogue") {
-                    TextField("Permission reference for public sharing", text: $rightsReference)
-                    Toggle("I can share this recipe and host a public copy of its photo", isOn: $sharePermissionConfirmed)
-                        .toggleStyle(.checkbox)
-                    Button("Approve for Shared Catalogue") {
-                        harvest.approveImporterShare(recipe, rightsReference: rightsReference, rightsConfirmed: sharePermissionConfirmed)
-                    }.disabled(!sharePermissionConfirmed || rightsReference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !recipe.exportProblems.isEmpty || harvest.isCloudSyncing)
-                    Text("Publisher credit does not transfer ownership. Only publish recipes and photos Stocked is allowed to share.")
-                        .font(.caption).foregroundStyle(.secondary)
-                  }
+                Label(catalogueStatus(recipe),
+                      systemImage: harvest.linkedShares[recipe.id]?.sharedAt != nil ? "checkmark.circle" : "clock")
+                    .font(.callout).foregroundStyle(.secondary)
+                if harvest.linkedShares[recipe.id].map({ $0.sharedAt == nil }) == true {
+                    Button("Send Now") { harvest.publishLinkedShares() }
                 }
                 if let status = harvest.cloudSyncStatus {
                     Text(status).font(.caption).foregroundStyle(.secondary)
-                }
-                if let share = harvest.importerShares[recipe.id], share.sharedAt == nil, share.reviewReason == nil {
-                    HStack {
-                        Button("Retry Sharing") { harvest.retryImporterShares() }
-                        Button("Cancel Pending Share") { harvest.cancelImporterShare(recipe.id) }
-                    }.disabled(harvest.isCloudSyncing)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
         }.frame(width: 560, height: 400)

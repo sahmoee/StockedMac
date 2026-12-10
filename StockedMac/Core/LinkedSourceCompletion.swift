@@ -34,18 +34,58 @@ import Network
 
 nonisolated enum LinkedSourcePolicy {
     nonisolated struct Publisher: Sendable, Equatable {
-        let name: String
+        /// The credit a row must carry. nil: any credit the curated catalogue row names.
+        let name: String?
         let pageHosts: Set<String>
-        let imageHosts: Set<String>
+        /// nil: the photo's own public https host, with no redirect to another host.
+        let imageHosts: Set<String>?
+
+        func credits(_ attribution: String) -> Bool {
+            if let name { return attribution == name }
+            return !attribution.isEmpty
+        }
+
+        func allowsImage(host: String) -> Bool {
+            if let imageHosts { return imageHosts.contains(host) }
+            return LinkedSourcePolicy.isPublicHost(host)
+        }
+
+        func imageRedirectHosts(for url: URL) -> Set<String> {
+            imageHosts ?? Set([url.host?.lowercased()].compactMap { $0 })
+        }
     }
 
-    /// Publishers whose pages a device may read to complete a linked row. A row from any other
-    /// host is ignored. Image hosts are the publisher's own photo CDN only.
+    /// Publishers with a fixed credit and photo CDN. Any other public recipe site in the curated
+    /// catalogue is read the same way, limited to its own host (and its www twin).
     static let publishers: [Publisher] = [
         Publisher(name: "Food Network",
                   pageHosts: ["www.foodnetwork.com", "foodnetwork.com"],
                   imageHosts: ["food.fnr.sndimg.com"]),
     ]
+
+    static func publisher(forHost raw: String) -> Publisher? {
+        let host = raw.lowercased()
+        if let known = publishers.first(where: { $0.pageHosts.contains(host) }) { return known }
+        guard isPublicHost(host) else { return nil }
+        let bare = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        return Publisher(name: nil, pageHosts: [bare, "www." + bare], imageHosts: nil)
+    }
+
+    /// A public DNS name: letters, digits, dots and hyphens, at least one dot, no IP literal and
+    /// no local, private or reserved suffix. Devices never read a LAN address for a recipe.
+    static func isPublicHost(_ host: String) -> Bool {
+        let host = host.lowercased()
+        guard (4...253).contains(host.count), host.contains("."), !host.hasPrefix("."), !host.hasSuffix("."),
+              !host.contains(".."),
+              host.unicodeScalars.allSatisfy({ ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "." || $0 == "-" })
+        else { return false }
+        let labels = host.split(separator: ".")
+        guard labels.allSatisfy({ !$0.hasPrefix("-") && !$0.hasSuffix("-") && $0.count <= 63 }),
+              let last = labels.last, last.count >= 2, last.contains(where: { $0.isLetter }) else { return false }
+        let reserved = ["local", "localhost", "internal", "intranet", "lan", "home", "corp", "test", "invalid",
+                        "example", "arpa", "onion", "localdomain", "home.arpa"]
+        return !reserved.contains(where: { host == $0 || host.hasSuffix("." + $0) })
+    }
 
     static let catalogueKind = "managed-linked-v1"
     static let routePath = "/stocked/harvest/linked-recipes"
@@ -58,8 +98,8 @@ nonisolated enum LinkedSourcePolicy {
         id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    /// Strict https publisher page URL: no credentials, default port, an allowlisted host and no
-    /// query string. Returns the URL without its fragment.
+    /// Strict https publisher page URL: no credentials, default port, a public host and no query
+    /// string. Returns the URL without its fragment.
     static func pageURL(_ raw: String) -> (url: URL, publisher: Publisher)? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 2048,
@@ -68,7 +108,7 @@ nonisolated enum LinkedSourcePolicy {
               parts.port == nil || parts.port == 443,
               let host = parts.host?.lowercased(),
               parts.percentEncodedQuery == nil || parts.percentEncodedQuery == "",
-              let publisher = publishers.first(where: { $0.pageHosts.contains(host) }) else { return nil }
+              let publisher = publisher(forHost: host) else { return nil }
         parts.scheme = "https"
         parts.host = host
         parts.port = nil
@@ -96,7 +136,7 @@ nonisolated enum LinkedSourcePolicy {
         guard text.utf8.count <= 2048, let parts = URLComponents(string: text),
               parts.scheme?.lowercased() == "https", parts.user == nil, parts.password == nil,
               parts.port == nil || parts.port == 443,
-              let host = parts.host?.lowercased(), publisher.imageHosts.contains(host),
+              let host = parts.host?.lowercased(), publisher.allowsImage(host: host),
               let url = parts.url else { return nil }
         let token = url.path.lowercased()
         let branding = ["logo", "favicon", "app-icon", "placeholder", "default-og", "og-default",
@@ -188,7 +228,7 @@ nonisolated struct LinkedCataloguePage: Sendable {
         let pageURL = page.url, publisher = page.publisher
         let title = text("title", max: 500)
         let attribution = text("attribution", max: 200)
-        guard !title.isEmpty, attribution == publisher.name else { return nil }
+        guard !title.isEmpty, publisher.credits(attribution) else { return nil }
         let ingredients: [String] = ((object["ingredients"] as? [Any]) ?? []).prefix(150).compactMap { item in
             if let line = item as? String {
                 let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -653,9 +693,10 @@ actor LinkedSourceCompleter {
                 await pace(candidate.host ?? "")
                 let image = try await fetch(LinkedSourceTransport.request(candidate, accept: "image/jpeg,image/png,image/webp,image/*;q=0.8",
                                                                           timeout: LinkedSourcePolicy.publisherTimeout),
-                                            LinkedSourcePolicy.maxPublisherImageBytes, publisher.imageHosts)
+                                            LinkedSourcePolicy.maxPublisherImageBytes, publisher.imageRedirectHosts(for: candidate))
                 guard image.status == 200, image.finalURL.scheme?.lowercased() == "https",
-                      let host = image.finalURL.host?.lowercased(), publisher.imageHosts.contains(host),
+                      let host = image.finalURL.host?.lowercased(),
+                      publisher.imageRedirectHosts(for: candidate).contains(host), publisher.allowsImage(host: host),
                       (image.mimeType ?? "").lowercased().hasPrefix("image/"),
                       let jpeg = LinkedPhotoVerifier.verifiedJPEG(image.data) else { continue }
                 await store.recordSuccess(id: row.id, steps: parsed.steps, photoURL: candidate.absoluteString, jpeg: jpeg)

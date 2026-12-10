@@ -51,6 +51,67 @@ enum HarvestCloudSync {
         }
     }
 
+    /// Same operator grant as above. Publishes facts-only linked rows: title, ingredients, times,
+    /// servings, categories, the source page and its credit. Never directions or photos.
+    static func configuredLinkedPublisher() -> HarvestModel.LinkedPublisher? {
+        guard MacWorkerClient.isConfigured,
+              let base = MacWorkerClient.endpoint, base.scheme == "https",
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+              let token = publisherToken() else { return nil }
+        return { body in try await pushLinkedRows(body, base: base, token: token) }
+    }
+
+    /// A linked catalogue row for an imported recipe, or nil when the page is not a complete
+    /// recipe (title, two or more ingredients, at least one step) on a public https address.
+    static func linkedPayload(for draft: RecipeDraft) -> [String: Any]? {
+        let candidates = [draft.source.canonicalURL, draft.source.url]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let source = candidates.first(where: { LinkedSourcePolicy.canonicalKey($0) != nil }),
+              let page = LinkedSourcePolicy.pageURL(source),
+              let id = LinkedSourcePolicy.canonicalKey(source) else { return nil }
+        let full = payload(for: draft)
+        let title = (full["title"] as? String) ?? ""
+        let ingredients = ((full["ingredients"] as? [[String: Any]]) ?? []).filter {
+            !(($0["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let hasSteps = draft.instructionSections.flatMap(\.steps)
+            .contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !title.isEmpty, ingredients.count >= 2, hasSteps else { return nil }
+        let host = page.url.host?.lowercased() ?? ""
+        let fallbackCredit = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        let credit = page.publisher.name
+            ?? ((full["attribution"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : String($0.prefix(200)) }
+            ?? fallbackCredit
+        var row: [String: Any] = [
+            "contentMode": "linked", "id": id, "title": title, "sourceURL": page.url.absoluteString,
+            "attribution": credit, "rightsStatus": "unverified", "ingredients": Array(ingredients.prefix(150)),
+            "categories": full["categories"] ?? [], "tags": full["tags"] ?? [], "cuisine": full["cuisine"] ?? "",
+        ]
+        for key in ["prepTime", "cookTime", "servings"] { if let value = full[key] { row[key] = value } }
+        return row
+    }
+
+    private static func pushLinkedRows(_ body: Data, base: URL, token: String) async throws -> Int {
+        var request = URLRequest(url: base.appendingPathComponent("harvest/managed-linked-cache"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        MacBuildConfig.authorizeWorkerRequest(&request)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.httpBody = body
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: CatalogueNoRedirects())
+        guard let http = response as? HTTPURLResponse else {
+            throw MacServiceError.malformedResponse("The catalogue did not respond.")
+        }
+        guard (200..<300).contains(http.statusCode) else { throw MacServiceError.httpStatus(http.statusCode, nil) }
+        guard let receipt = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              receipt["ok"] as? Bool == true, receipt["schemaVersion"] as? Int == 2,
+              let stored = receipt["stored"] as? Int, receipt["preserved"] is Int else {
+            throw MacServiceError.malformedResponse("The catalogue did not confirm the recipes.")
+        }
+        return stored
+    }
+
     private static func publisherToken() -> String? {
         let context = LAContext()
         context.interactionNotAllowed = true

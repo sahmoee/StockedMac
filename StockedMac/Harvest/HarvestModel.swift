@@ -163,6 +163,23 @@ final class HarvestModel {
     private var importerSharesURL: URL {
         paths.root.appendingPathComponent("importer-catalogue-outbox.json")
     }
+
+    // Imported recipes go to the shared catalogue automatically as linked rows (facts and credit;
+    // each device reads directions and the photo from the source). Durable across relaunches.
+    typealias LinkedPublisher = @MainActor (Data) async throws -> Int
+    @ObservationIgnored var linkedPublisherOverride: LinkedPublisher?
+    private(set) var linkedShares: [UUID: LinkedShare] = [:]
+    @ObservationIgnored private var linkedSharesLoaded = false
+    @ObservationIgnored private var isPublishingLinked = false
+
+    struct LinkedShare: Codable, Equatable {
+        let catalogueID: String
+        var sharedAt: Date?
+    }
+
+    private var linkedSharesURL: URL {
+        paths.root.appendingPathComponent("importer-linked-catalogue.json")
+    }
     /// Past browse sessions, newest first, restored from DiscoveryReports on disk.
     var sessionHistory: [DiscoveryReport] = []
     /// One durable, unfiltered discovery snapshot per source. These summaries let the
@@ -401,6 +418,8 @@ final class HarvestModel {
                     try loadImporterShares()
                     loadImporterLinkFailures()
                     retryImporterShares()
+                    queueExistingImportsForCatalogue()
+                    publishLinkedShares()
                 } catch {
                     cloudSyncStatus = "Could not read shared catalogue approvals. No recipes were shared."
                 }
@@ -1069,26 +1088,14 @@ final class HarvestModel {
                 message += " • auto-approved"
             }
             if isImporterWorkspace {
+                // Every complete recipe goes to the shared catalogue as a linked, credited row.
                 let draft = detail.recipe
-                if let approval = importerBatchApproval, approval.urls.contains(outcome.url),
-                   !detail.wasUpdate, detail.duplicateTitles.isEmpty,
-                   draft.exportProblems.isEmpty,
-                   CooklangFederationPolicy.publicURL(draft.source.url)?.host?.lowercased() == approval.host,
-                   draft.source.canonicalURL.map({ CooklangFederationPolicy.publicURL($0)?.host?.lowercased() == approval.host }) != false {
-                    do {
-                        try saveImporterApproval(draft, rightsReference: approval.rights)
-                        message = "Ready to share: \(draft.title)"
-                    } catch {
-                        saveImporterReview(draft.id, reason: error.localizedDescription)
-                        message = "Needs review: \(draft.title)"
-                    }
+                if let row = HarvestCloudSync.linkedPayload(for: draft), let catalogueID = row["id"] as? String {
+                    queueLinkedShare(draft.id, catalogueID: catalogueID)
+                    message = "Sharing: \(draft.title)"
                 } else {
-                    let reason = detail.wasUpdate ? "An existing recipe changed. Review the new content and its permission."
-                        : !detail.duplicateTitles.isEmpty ? "This looks like a duplicate. Check the recipe and its original source."
-                        : draft.exportProblems.isEmpty ? "Imported with source credit. Not published to the shared catalogue."
-                        : "Imported for review. Check the source, photo, or missing recipe details."
-                    saveImporterReview(draft.id, reason: reason)
-                    message = "Needs review: \(draft.title)"
+                    saveImporterReview(draft.id, reason: "Not a complete recipe page (no ingredient list or steps found), so it was not shared.")
+                    message = "Not shared: \(draft.title)"
                 }
             }
             log(detail.duplicateTitles.isEmpty ? .success : .warning, message, url: outcome.url)
@@ -1240,7 +1247,7 @@ final class HarvestModel {
             }
         }
         await reload()
-        if isImporterWorkspace { retryImporterShares() }
+        if isImporterWorkspace { retryImporterShares(); publishLinkedShares() }
 
         if !retryQueue.isEmpty {
             let retries = retryQueue
@@ -3297,6 +3304,97 @@ final class HarvestModel {
         } catch {
             importerShares[id] = ImporterShare(approval: "", rightsReference: "", reviewReason: reason)
             cloudSyncStatus = "Could not save this recipe’s review status: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Linked catalogue outbox
+
+    private func loadLinkedShares() {
+        guard !linkedSharesLoaded else { return }
+        if let data = try? Data(contentsOf: linkedSharesURL),
+           let decoded = try? JSONDecoder().decode([UUID: LinkedShare].self, from: data) {
+            linkedShares = decoded
+        }
+        linkedSharesLoaded = true
+    }
+
+    private func saveLinkedShares() {
+        do { try JSONEncoder().encode(linkedShares).write(to: linkedSharesURL, options: .atomic) }
+        catch { cloudSyncStatus = "Could not save the shared catalogue outbox: \(error.localizedDescription)" }
+    }
+
+    private func queueLinkedShare(_ id: UUID, catalogueID: String) {
+        loadLinkedShares()
+        guard linkedShares[id]?.catalogueID != catalogueID else { return }
+        linkedShares[id] = LinkedShare(catalogueID: catalogueID, sharedAt: nil)
+        saveLinkedShares()
+    }
+
+    /// Recipes imported before automatic sharing go to the catalogue too.
+    private func queueExistingImportsForCatalogue() {
+        loadLinkedShares()
+        var added = 0
+        for draft in recipes where linkedShares[draft.id] == nil {
+            guard let row = HarvestCloudSync.linkedPayload(for: draft), let catalogueID = row["id"] as? String else { continue }
+            linkedShares[draft.id] = LinkedShare(catalogueID: catalogueID, sharedAt: nil)
+            added += 1
+        }
+        if added > 0 { saveLinkedShares() }
+    }
+
+    var pendingLinkedShareCount: Int { linkedShares.values.filter { $0.sharedAt == nil }.count }
+
+    func publishLinkedShares() {
+        loadLinkedShares()
+        guard isImporterWorkspace || linkedPublisherOverride != nil, !isPublishingLinked else { return }
+        let pending = linkedShares.filter { $0.value.sharedAt == nil }.sorted { $0.key.uuidString < $1.key.uuidString }
+        guard !pending.isEmpty else { return }
+        guard let publisher = linkedPublisherOverride ?? HarvestCloudSync.configuredLinkedPublisher() else {
+            cloudSyncStatus = "\(pending.count) recipe\(pending.count == 1 ? "" : "s") waiting for the shared catalogue. Catalogue delivery is not configured on this Mac."
+            return
+        }
+        isPublishingLinked = true
+        Task {
+            defer { isPublishingLinked = false }
+            var added = 0, delivered = 0
+            var index = 0
+            while index < pending.count {
+                let chunk = Array(pending[index..<min(index + 50, pending.count)])
+                index += 50
+                var rows: [[String: Any]] = []
+                var ids: [UUID] = []
+                var seen = Set<String>()
+                for (id, share) in chunk {
+                    guard let draft = recipes.first(where: { $0.id == id }),
+                          let row = HarvestCloudSync.linkedPayload(for: draft),
+                          row["id"] as? String == share.catalogueID else {
+                        linkedShares[id] = nil   // removed or no longer a complete recipe
+                        continue
+                    }
+                    ids.append(id)
+                    // Two imports of one page share one catalogue id; send it once.
+                    if seen.insert(share.catalogueID).inserted { rows.append(row) }
+                }
+                guard !rows.isEmpty else { continue }
+                do {
+                    let body = try JSONSerialization.data(withJSONObject: ["schemaVersion": 2, "recipes": rows], options: [.sortedKeys])
+                    added += try await publisher(body)
+                    let now = Date()
+                    for id in ids { linkedShares[id]?.sharedAt = now }
+                    delivered += ids.count
+                    saveLinkedShares()
+                } catch {
+                    saveLinkedShares()
+                    cloudSyncStatus = "\(delivered) shared; \(pendingLinkedShareCount) waiting. The catalogue could not be reached: \(error.localizedDescription)"
+                    return
+                }
+            }
+            saveLinkedShares()
+            if delivered > 0 {
+                cloudSyncStatus = added == delivered
+                    ? "\(added) recipe\(added == 1 ? "" : "s") added to the shared catalogue."
+                    : "\(delivered) shared: \(added) new, \(delivered - added) already in the catalogue."
+            }
         }
     }
 

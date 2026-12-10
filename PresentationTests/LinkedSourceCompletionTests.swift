@@ -121,7 +121,7 @@ final class LinkedSourceCompletionTests: XCTestCase {
 
     // MARK: Identity and validation
 
-    func testCanonicalKeyMatchesManagedIdentity() {
+    func testCanonicalKeyMatchesManagedIdentity() throws {
         XCTAssertEqual(LinkedSourcePolicy.canonicalKey(Self.page), Self.id)
         XCTAssertEqual(LinkedSourcePolicy.canonicalKey(Self.page + "/"), Self.id)
         XCTAssertEqual(LinkedSourcePolicy.canonicalKey("HTTPS://WWW.FoodNetwork.com/recipes/Strawberry-Shortcake-Rolls-18944336#top"), Self.id)
@@ -131,6 +131,20 @@ final class LinkedSourceCompletionTests: XCTestCase {
         XCTAssertNil(LinkedSourcePolicy.canonicalKey("https://www.foodnetwork.com/recipes/x?session=abc"))
         XCTAssertNil(LinkedSourcePolicy.canonicalKey("https://evil.example.test/recipes/x"))
         XCTAssertNil(LinkedSourcePolicy.canonicalKey("https://foodnetwork.com.evil.test/recipes/x"))
+        XCTAssertNil(LinkedSourcePolicy.canonicalKey("https://192.168.1.20/recipes/x"))
+        XCTAssertNil(LinkedSourcePolicy.canonicalKey("https://nas.local/recipes/x"))
+        XCTAssertNil(LinkedSourcePolicy.canonicalKey("https://localhost/recipes/x"))
+        XCTAssertNotNil(LinkedSourcePolicy.canonicalKey("https://www.averiecooks.com/chicken-tacos/"))
+        let generic = try XCTUnwrap(LinkedSourcePolicy.pageURL("https://www.averiecooks.com/chicken-tacos/")).publisher
+        XCTAssertNil(generic.name)
+        XCTAssertTrue(generic.credits("Averie Cooks"))
+        XCTAssertFalse(generic.credits(""))
+        XCTAssertEqual(generic.pageHosts, ["averiecooks.com", "www.averiecooks.com"])
+        XCTAssertNotNil(LinkedSourcePolicy.imageURL("https://i0.wp.com/www.averiecooks.com/wp-content/uploads/tacos.jpg", publisher: generic))
+        XCTAssertNil(LinkedSourcePolicy.imageURL("https://10.0.0.4/tacos.jpg", publisher: generic))
+        XCTAssertNil(LinkedSourcePolicy.imageURL("https://www.averiecooks.com/wp-content/logo.png", publisher: generic))
+        let foodNetwork = try XCTUnwrap(LinkedSourcePolicy.pageURL("https://www.foodnetwork.com/recipes/x")).publisher
+        XCTAssertFalse(foodNetwork.credits("Someone Else"), "Food Network rows keep their fixed credit")
         let fn = LinkedSourcePolicy.publishers[0]
         XCTAssertNotNil(LinkedSourcePolicy.imageURL(Self.photo, publisher: fn))
         XCTAssertNil(LinkedSourcePolicy.imageURL("https://cdn.evil.test/a.jpg", publisher: fn))

@@ -97,4 +97,46 @@ final class MacLinkedSourceCatalogueTests: XCTestCase {
         let photo = linked.store.photoFile(for: withdrawnID)
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(photo).path))
     }
+
+    // Imported recipes go to the shared catalogue as facts and credit only; pages that are not
+    // complete recipes are not shared.
+    func testImportedRecipeBecomesFactsOnlyCreditedCatalogueRow() throws {
+        func draft(_ url: String, attribution: String, steps: [String], ingredients: [String]) -> RecipeDraft {
+            RecipeDraft(title: "Chicken Tacos",
+                        summary: "Publisher prose that must never be shared.",
+                        source: HarvestSource(url: url, canonicalURL: nil, host: URL(string: url)?.host ?? "",
+                                              author: nil, attribution: attribution),
+                        image: RecipeImage(originalURL: "https://www.averiecooks.com/wp-content/uploads/tacos.jpg", localPath: nil),
+                        ingredientSections: [IngredientSection(name: nil, items: ingredients.map {
+                            IngredientItem(raw: $0, quantity: nil, quantityText: nil, unit: nil, name: $0, preparation: nil, notes: nil)
+                        })],
+                        instructionSections: [InstructionSection(name: nil, steps: steps)],
+                        servings: 4, parser: "test", sourceFingerprint: url)
+        }
+        let tacos = draft("https://www.averiecooks.com/chicken-tacos/", attribution: "Averie Cooks",
+                          steps: ["Season the chicken.", "Cook and serve."], ingredients: ["1 lb chicken", "8 tortillas", "1 lime"])
+        let row = try XCTUnwrap(HarvestCloudSync.linkedPayload(for: tacos))
+        XCTAssertEqual(row["contentMode"] as? String, "linked")
+        XCTAssertEqual(row["id"] as? String, LinkedSourcePolicy.canonicalKey("https://www.averiecooks.com/chicken-tacos/"))
+        XCTAssertEqual(row["attribution"] as? String, "Averie Cooks")
+        XCTAssertEqual(row["rightsStatus"] as? String, "unverified")
+        XCTAssertEqual((row["ingredients"] as? [[String: Any]])?.count, 3)
+        for key in ["instructions", "description", "image", "imageURL", "imageAttribution", "photoJPEG"] {
+            XCTAssertNil(row[key], "\(key) must never leave the Mac in a linked row")
+        }
+        // The Worker and devices accept exactly this shape.
+        let encoded = try JSONSerialization.data(withJSONObject: row)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let accepted = try XCTUnwrap(LinkedCataloguePage.row(decoded), "devices accept the shared row")
+        XCTAssertEqual(accepted.attribution, "Averie Cooks")
+
+        let blogPost = draft("https://www.averiecooks.com/calm-yourself-with-natural-supplements/", attribution: "Averie Cooks",
+                             steps: [], ingredients: ["chamomile"])
+        XCTAssertNil(HarvestCloudSync.linkedPayload(for: blogPost), "a page that is not a recipe is not shared")
+        let lan = draft("https://nas.local/tacos", attribution: "Home", steps: ["Cook."], ingredients: ["a", "b"])
+        XCTAssertNil(HarvestCloudSync.linkedPayload(for: lan))
+        let foodNetwork = draft("https://www.foodnetwork.com/recipes/tacos-1", attribution: "Bobby Flay",
+                                steps: ["Cook."], ingredients: ["a", "b"])
+        XCTAssertEqual(HarvestCloudSync.linkedPayload(for: foodNetwork)?["attribution"] as? String, "Food Network")
+    }
 }
