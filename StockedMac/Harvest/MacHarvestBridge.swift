@@ -73,6 +73,111 @@ enum MacHarvestBridge {
         return added
     }
 
+    struct PrivateBatchResult {
+        var added = 0
+        var existing = 0
+        var keptForReview = 0
+        var writeFailed = false
+    }
+
+    /// Import complete selected drafts into My Recipes, not into the public catalogue.
+    /// The bundled photo is kept below the household transport cap and must not be
+    /// replaced by a remote URL: sync drops embedded bytes whenever a URL is present.
+    static func addReviewedPrivately(
+        _ drafts: [RecipeDraft], to store: MacKitchenStore,
+        currentIDs: ([RecipeDraft]) -> Set<UUID> = { Set($0.map(\.id)) }
+    ) async -> PrivateBatchResult {
+        var result = PrivateBatchResult()
+        let destination = store.sync?.code
+        guard !store.isLoading else {
+            result.keptForReview = drafts.count
+            return result
+        }
+        func sourceKey(_ value: String?) -> String? {
+            value.flatMap { try? URLSafety.validatedRemoteURL($0) }
+                .map { URLSafety.normalized($0).absoluteString }
+        }
+        let local = store.recipes.filter(\.belongsToMyCollection)
+        var sources = Set(local.compactMap { sourceKey($0.attributedSourceURL) })
+        var titles = Set(local.filter { $0.attributedSourceURL?.nilIfBlank == nil }.map { normalizedTitle($0.title) })
+        var ids = Set(store.recipes.map(\.id))
+        for index in stride(from: 0, to: drafts.count, by: 16) {
+            guard !Task.isCancelled, store.sync?.code == destination else { break }
+            let page = Array(drafts[index..<min(index + 16, drafts.count)])
+            let loader = Task.detached(priority: .utility) {
+                page.compactMap { draft -> (RecipeDraft, Data)? in
+                    guard !Task.isCancelled, let data = reviewedPrivatePhoto(draft) else { return nil }
+                    return (draft, data)
+                }
+            }
+            let prepared = await withTaskCancellationHandler { await loader.value } onCancel: { loader.cancel() }
+            guard !Task.isCancelled, store.sync?.code == destination else { break }
+            let current = currentIDs(page)
+            // The household may have pulled additional recipes while photo work was off-main.
+            let currentLocal = store.recipes.filter(\.belongsToMyCollection)
+            sources.formUnion(currentLocal.compactMap { sourceKey($0.attributedSourceURL) })
+            titles.formUnion(currentLocal.filter { $0.attributedSourceURL?.nilIfBlank == nil }.map { normalizedTitle($0.title) })
+            ids.formUnion(store.recipes.map(\.id))
+            for (draft, photo) in prepared where current.contains(draft.id) {
+                let url = draft.source.canonicalURL?.nilIfBlank ?? draft.source.url.nilIfBlank
+                let title = normalizedTitle(draft.title)
+                let key = sourceKey(url)
+                guard !ids.contains(draft.id), key.map({ !sources.contains($0) }) ?? !titles.contains(title) else {
+                    result.existing += 1
+                    continue
+                }
+                guard var provenance = try? PortableRecipeSource(format: "json", filename: "Reviewed Recipe.json", originalText: "") else {
+                    continue
+                }
+                provenance.catalogueSharingApproved = false
+                provenance.originalSourceURL = url
+                var recipe = userRecipe(from: draft, preparedPhoto: photo)
+                recipe.id = draft.id
+                recipe.portableSource = provenance
+                recipe.imageURL = nil
+                recipe.imageValidatedAt = Date()
+                store.addRecipe(recipe)
+                if store.recipes.last?.id == recipe.id {
+                    ids.insert(recipe.id)
+                    if let key { sources.insert(key) } else { titles.insert(title) }
+                    result.added += 1
+                }
+            }
+        }
+        result.keptForReview = drafts.count - result.added - result.existing
+        if result.added > 0 {
+            store.saveNow()
+            result.writeFailed = store.lastSaveError != nil
+        }
+        return result
+    }
+
+    nonisolated private static func reviewedPrivatePhoto(_ draft: RecipeDraft) -> Data? {
+        guard draft.reviewState != .rejected, draft.standards.requiredPassed,
+              !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              draft.ingredientSections.flatMap(\.items).contains(where: { !$0.raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              draft.instructionSections.flatMap(\.steps).contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              let image = draft.image, let path = image.localPath,
+              !MacRecipeImagePolicy.isKnownPublisherPlaceholder(image.originalURL) else { return nil }
+        let file = URL(fileURLWithPath: path)
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (4_097...12_000_000).contains(size),
+              let original = try? Data(contentsOf: file) else { return nil }
+        return householdPhoto(original)
+    }
+
+    nonisolated static func householdPhoto(_ original: Data) -> Data? {
+        guard MacRecipeImagePolicy.isVerifiedCatalogueImage(original) else { return nil }
+        let limit = MacHouseholdSync.maxSyncedImageBytes
+        let photo = original.count <= limit ? original : HarvestCloudSync.downsampledJPEG(original, toAtMost: limit)
+        guard let photo, photo.count <= limit, MacRecipeImagePolicy.isVerifiedCatalogueImage(photo) else { return nil }
+        return photo
+    }
+
+    nonisolated static func canReviewPrivately(_ draft: RecipeDraft) -> Bool {
+        reviewedPrivatePhoto(draft) != nil
+    }
+
     /// One sentence for the status line: what happened, and why the number may be lower
     /// than what was asked for.
     static func summary(added: Int, of requested: Int) -> String {
@@ -93,7 +198,7 @@ enum MacHarvestBridge {
 
     // MARK: - Conversion
 
-    static func userRecipe(from draft: RecipeDraft) -> UserRecipe {
+    static func userRecipe(from draft: RecipeDraft, preparedPhoto: Data? = nil) -> UserRecipe {
         var recipe = UserRecipe(title: draft.title.trimmingCharacters(in: .whitespacesAndNewlines))
         recipe.description = draft.summary ?? ""
 
@@ -123,7 +228,7 @@ enum MacHarvestBridge {
             sourceName: draft.source.attribution,
             author: draft.source.author
         )
-        recipe.imageData = imageData(from: draft.image)
+        recipe.imageData = preparedPhoto ?? imageData(from: draft.image)
         return recipe
     }
 

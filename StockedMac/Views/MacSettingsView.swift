@@ -119,10 +119,7 @@ struct MacSettingsView: View {
 
             Section {
                 LabeledContent("Sharing service") {
-                    Label(MacBuildConfig.isWorkerConfigured ? "Configured" : "Not configured",
-                          systemImage: MacBuildConfig.isWorkerConfigured
-                                       ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(MacBuildConfig.isWorkerConfigured ? MacTheme.green : .orange)
+                    Label("Secure device sync", systemImage: "lock.shield")
                 }
                 LabeledContent("Endpoint") {
                     Text(MacBuildConfig.receiptWorkerURL)
@@ -132,13 +129,6 @@ struct MacSettingsView: View {
                 }
             } header: {
                 Text("Connection")
-            } footer: {
-                if !MacBuildConfig.isWorkerConfigured {
-                    Text("This build has no sharing key, so household sync will fail. The "
-                         + "README explains the single build setting that fixes it.")
-                        .font(.caption).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
         }
         .formStyle(.grouped)

@@ -16,6 +16,7 @@
 
 import SwiftUI
 import AppKit
+import Observation
 
 @main
 struct StockedMacApp: App {
@@ -38,6 +39,24 @@ struct StockedMacApp: App {
         // survive relaunch while the bounded background updater revalidates them.
         URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024,
                                    diskCapacity: 256 * 1024 * 1024)
+    }
+
+    /// Observe app-owned stores rather than a window, so the Dock stays current in the background.
+    @MainActor
+    private static func observeQueueBadge(harvest: HarvestModel, inbox: MacRecipeFolderInbox) {
+        let count = withObservationTracking {
+            harvest.importerQueueCount(inboxFileCount: inbox.queue.count)
+        } onChange: { [weak harvest, weak inbox] in
+            // Observation fires before mutation and is one-shot. Read the latest committed values.
+            Task { @MainActor in
+                guard let harvest, let inbox else { return }
+                observeQueueBadge(harvest: harvest, inbox: inbox)
+            }
+        }
+        let label = count > 0 ? String(count) : nil
+        if NSApp.dockTile.badgeLabel != label {
+            NSApp.dockTile.badgeLabel = label
+        }
     }
 
     var body: some Scene {
@@ -64,8 +83,10 @@ struct StockedMacApp: App {
                     // `.task` on the root view can run again if the window is recreated,
                     // so this is guarded — loading twice would be harmless but pulling
                     // twice is a wasted round trip.
-                    guard !didStart else { return }
+                    // The XCTest host shares this app's container; it must never load, sync or retry shares.
+                    guard !didStart, !MacLinkedSourceCatalogue.isTestHost else { return }
                     didStart = true
+                    Self.observeQueueBadge(harvest: harvest, inbox: recipeInbox)
                     store.sync = sync
                     store.writerID = sync.memberID
                     // File reads, JSON decoding and recipe repair run off the main actor so a large
@@ -83,6 +104,9 @@ struct StockedMacApp: App {
                     // Public sharing uses its own explicit rights-attested queue.
                     harvest.kitchen = store
                     harvest.start(importerWorkspace: true)
+                    // The recipe drop folder (e.g. Oaklyn Recipe Scout's inbox) was never
+                    // started, so new files only appeared after a manual "Scan now".
+                    recipeInbox.start()
                     // The session is only needed by the AI routes, and getting it wrong
                     // must never block the kitchen from opening — so it is fired off
                     // rather than awaited in line with the pull.

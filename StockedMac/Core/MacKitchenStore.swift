@@ -304,7 +304,7 @@ final class MacKitchenStore {
         isLoading = false
         if loaded.recipesChanged {
             dirty.insert(.recipes)
-            flush()
+            scheduleFlush()
         }
     }
 

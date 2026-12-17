@@ -15,6 +15,9 @@ struct MacRecipeInterchangeView: View {
     @State private var duplicates = Set<UUID>()
     @State private var added: [UUID: UserRecipe] = [:]
     @State private var mayPublish = false
+    @State private var permission = ""
+    @State private var confirmed = false
+    @State private var published = Set<UUID>()
     @State private var busy = false
     @State private var message = "Choose recipe files or an exported archive to preview. Nothing changes until you import."
     @State private var importTask: Task<Void, Never>?
@@ -24,7 +27,7 @@ struct MacRecipeInterchangeView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Portable recipes", systemImage: "doc.badge.arrow.up").font(.title2.weight(.semibold))
+                Label(inboxReview == nil ? "Portable recipes" : "Review for Shared Catalogue", systemImage: "doc.badge.arrow.up").font(.title2.weight(.semibold))
                 Spacer()
                 Button(busy ? "Cancel import" : "Done") {
                     importTask?.cancel()
@@ -32,7 +35,7 @@ struct MacRecipeInterchangeView: View {
                 }.keyboardShortcut(.cancelAction)
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), alignment: .leading)], alignment: .leading) {
-                if !isExportOnly { Button("Choose files or archives…") { openFile() }.disabled(busy) }
+                if !isExportOnly && inboxReview == nil { Button("Choose files or archives…") { openFile() }.disabled(busy) }
                 Button("Export library as JSON-LD…") { exportLibrary() }.disabled(busy || store.recipes.isEmpty)
                 Button("Export original files…") { exportOriginalFiles() }.disabled(busy)
                 if busy { ProgressView().controlSize(.small) }
@@ -53,12 +56,13 @@ struct MacRecipeInterchangeView: View {
                         ForEach(rows) { row in
                             MacCard(title: row.title.isEmpty ? "Untitled recipe" : row.title, systemImage: "book") {
                                 HStack {
-                                    Toggle("Import this recipe", isOn: Binding(get: { selected.contains(row.id) }, set: {
+                                    Toggle(inboxReview == nil ? "Import this recipe" : "Publish this recipe", isOn: Binding(get: { selected.contains(row.id) }, set: {
                                         if $0 { selected.insert(row.id) } else { selected.remove(row.id) }
+                                        confirmed = false
                                     }))
-                                    .disabled(busy || duplicates.contains(row.id) || !problems(row).isEmpty)
+                                    .disabled(busy || duplicates.contains(row.id) || published.contains(row.id) || !problems(row).isEmpty)
                                     Spacer()
-                                    Text(duplicates.contains(row.id) ? "Already here · skipped" : problems(row).isEmpty ? "Ready for photo check" : "Needs attention")
+                                    Text(published.contains(row.id) ? "Published" : duplicates.contains(row.id) ? "Already here · skipped" : problems(row).isEmpty ? "Ready for photo check" : "Needs attention")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Text("\(row.ingredients.count) ingredients · \(row.instructions.count) steps\(row.yield.isEmpty ? "" : " · Yield: " + row.yield)")
@@ -74,7 +78,7 @@ struct MacRecipeInterchangeView: View {
                                 DisclosureGroup("Preview ingredients, steps and credits") {
                                     VStack(alignment: .leading, spacing: 8) {
                                         if !row.summary.isEmpty { Text(row.summary) }
-                                        if !row.privateNotes.isEmpty { Text("Imported notes: " + row.privateNotes) }
+                                        if inboxReview == nil && !row.privateNotes.isEmpty { Text("Imported notes: " + row.privateNotes) }
                                         Text(row.ingredients.joined(separator: "\n"))
                                         Divider()
                                         Text(row.instructions.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n\n"))
@@ -92,8 +96,18 @@ struct MacRecipeInterchangeView: View {
                         }
                     }
                 }
+                if inboxReview != nil {
+                    Text("Publishes full recipes with verified photos to Shared Catalogue. Your personal library stays unchanged.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button(busy ? "Publishing…" : "Publish \(selected.count) to Shared Catalogue") { publishInbox() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(busy || selected.isEmpty)
+                    }
+                } else {
                 if connectedRecipe == nil {
-                    Toggle("Also share publicly — I have permission to publish these recipes and photos.", isOn: $mayPublish)
+                    Toggle("Also share publicly in the Shared Catalogue (source credited).", isOn: $mayPublish)
                         .disabled(busy)
                 }
                 Text(mayPublish ? "Public sharing needs an original source URL and a valid photo for every selected recipe." : "Recipes stay in your household. Original source details and notes remain private.")
@@ -108,6 +122,7 @@ struct MacRecipeInterchangeView: View {
                     Button("Import \(selected.count) recipes") { beginImport() }
                         .buttonStyle(.borderedProminent)
                         .disabled(busy || selected.isEmpty)
+                }
                 }
             } else { Spacer() }
             VStack(alignment: .leading, spacing: 4) {
@@ -189,23 +204,63 @@ struct MacRecipeInterchangeView: View {
 
     private func installPreview(_ parsed: [MacInterchangeRecipe], warnings: [String]) {
         rows = parsed
-        duplicates = duplicateIDs(in: parsed)
+        duplicates = inboxReview == nil ? duplicateIDs(in: parsed) : []
+        published = []
         selected = Set(parsed.filter { problems($0).isEmpty && !duplicates.contains($0.id) }.map(\.id))
         added = [:]
         importWarnings = warnings
-        message = "\(parsed.count) recipes found. \(duplicates.count) duplicates skipped. Review before importing."
+        message = inboxReview != nil
+            ? "\(parsed.count) recipes found. Review which complete recipes you want to publish."
+            : "\(parsed.count) recipes found. \(duplicates.count) duplicates skipped. Review before importing."
         if !warnings.isEmpty { message += " \(warnings.count) import notes: " + warnings.prefix(3).joined(separator: " · ") }
     }
 
-    private func problems(_ row: MacInterchangeRecipe) -> [String] { row.contentProblems + (mayPublish ? row.publicationProblems : []) }
+    private func problems(_ row: MacInterchangeRecipe) -> [String] { row.contentProblems + ((mayPublish || inboxReview != nil) ? row.publicationProblems : []) }
 
     private func duplicateIDs(in candidates: [MacInterchangeRecipe]) -> Set<UUID> {
         MacRecipeInterchangeAdapter.duplicateIDs(in: candidates, existing: store.recipes)
     }
 
+    private func publishInbox() {
+        guard inboxReview != nil,
+              let reference = HarvestCloudSync.catalogueRightsReference(permission) else { return }
+        let candidates = rows.filter { selected.contains($0.id) && !published.contains($0.id) && problems($0).isEmpty }
+        guard !candidates.isEmpty else { return }
+        busy = true
+        confirmed = false
+        importTask = Task {
+            defer { busy = false }
+            var completed = 0
+            var failed = 0
+            for (index, row) in candidates.enumerated() {
+                if Task.isCancelled { break }
+                message = "Checking recipe \(index + 1) of \(candidates.count)…"
+                let photo: Data
+                do {
+                    // The inbox normally provides the downloaded photo. The existing
+                    // bounded image loader is used only when an inbox row has no bytes.
+                    if let data = row.localImageData { photo = data }
+                    else { photo = try await MacRecipeInterchangeAdapter.imageData(row.imageURL) }
+                    guard MacRecipeImagePolicy.isVerifiedCatalogueImage(photo) else { failed += 1; continue }
+                    try Task.checkCancellation()
+                    try await HarvestCloudSync.publishReviewedInbox(row, rightsReference: reference, photo: photo)
+                    published.insert(row.id)
+                    selected.remove(row.id)
+                    completed += 1
+                } catch is CancellationError { break }
+                catch {
+                    message = "\(completed) published. Remaining recipes are still in review. " + error.localizedDescription
+                    return
+                }
+            }
+            message = "\(completed) published to Shared Catalogue. \(failed) photos need review."
+        }
+    }
+
     private func beginImport() {
         let candidates = rows.filter { selected.contains($0.id) && problems($0).isEmpty }
         let sharePublicly = connectedRecipe == nil && mayPublish
+        let keepEmbeddedForHousehold = inboxReview != nil && !sharePublicly
         busy = true
         importTask = Task {
             var failures: [String] = []
@@ -222,7 +277,17 @@ struct MacRecipeInterchangeView: View {
                         guard MacRecipeImagePolicy.isUsable(bytes) else { throw MacRecipeInterchange.ImportError.malformed }
                         try Task.checkCancellation()
                         guard !duplicateIDs(in: [row]).contains(row.id) else { continue }
-                        let recipe = MacRecipeInterchangeAdapter.userRecipe(row, image: bytes, catalogueSharingApproved: sharePublicly)
+                        let photo: Data
+                        if keepEmbeddedForHousehold {
+                            guard let embedded = try await MacRecipeInterchangeAdapter.offMain({ MacHarvestBridge.householdPhoto(bytes) }) else {
+                                throw MacServiceError.invalidRequest("The recipe photo couldn’t be prepared for sync. The original is still in the inbox.")
+                            }
+                            photo = embedded
+                        } else { photo = bytes }
+                        try Task.checkCancellation()
+                        guard !duplicateIDs(in: [row]).contains(row.id) else { continue }
+                        var recipe = MacRecipeInterchangeAdapter.userRecipe(row, image: photo, catalogueSharingApproved: sharePublicly)
+                        if keepEmbeddedForHousehold { recipe.imageURL = nil }
                         store.addRecipe(recipe)
                         if let saved = store.recipes.first(where: { $0.id == recipe.id }) {
                             added[saved.id] = saved

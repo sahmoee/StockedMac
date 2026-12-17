@@ -14,6 +14,7 @@
 		C83491F92C3C46CBDB9D31A0 /* SowensTestSupport in Frameworks */ = {isa = PBXBuildFile; productRef = 7967F31AEA0A6FE7F5870697 /* SowensTestSupport */; };
 		A1C0FFEE0000000000000001 /* LinkedSourceCompletionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0FFEE0000000000000002 /* LinkedSourceCompletionTests.swift */; };
 		A1C0FFEE0000000000000003 /* MacLinkedSourceCatalogueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0FFEE0000000000000004 /* MacLinkedSourceCatalogueTests.swift */; };
+		A1C0FFEE0000000000000005 /* PublishingNoLicenseGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0FFEE0000000000000006 /* PublishingNoLicenseGateTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -35,6 +36,7 @@
 		FDF02C4B88E9AD0486AE3885 /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.0.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
 		A1C0FFEE0000000000000002 /* LinkedSourceCompletionTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LinkedSourceCompletionTests.swift; sourceTree = "<group>"; };
 		A1C0FFEE0000000000000004 /* MacLinkedSourceCatalogueTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacLinkedSourceCatalogueTests.swift; sourceTree = "<group>"; };
+		A1C0FFEE0000000000000006 /* PublishingNoLicenseGateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PublishingNoLicenseGateTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -87,6 +89,7 @@
 				494F65421A8CBE3ED7EA1FBB /* SharedPresentationTests.swift */,
 				A1C0FFEE0000000000000004 /* MacLinkedSourceCatalogueTests.swift */,
 				A1C0FFEE0000000000000002 /* LinkedSourceCompletionTests.swift */,
+				A1C0FFEE0000000000000006 /* PublishingNoLicenseGateTests.swift */,
 			);
 			name = PresentationTests;
 			path = PresentationTests;
@@ -239,6 +242,7 @@
 			files = (
 				8208948A711F5F265B64348A /* SharedPresentationTests.swift in Sources */,
 				A1C0FFEE0000000000000003 /* MacLinkedSourceCatalogueTests.swift in Sources */,
+				A1C0FFEE0000000000000005 /* PublishingNoLicenseGateTests.swift in Sources */,
 				A1C0FFEE0000000000000001 /* LinkedSourceCompletionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -405,7 +409,7 @@
 				CODE_SIGN_ENTITLEMENTS = StockedMac/StockedMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 120;
+				CURRENT_PROJECT_VERSION = 119;
 				DEVELOPMENT_TEAM = 5DV5N49VG8;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
@@ -439,7 +443,7 @@
 				CODE_SIGN_ENTITLEMENTS = StockedMac/StockedMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 120;
+				CURRENT_PROJECT_VERSION = 119;
 				DEVELOPMENT_TEAM = 5DV5N49VG8;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;

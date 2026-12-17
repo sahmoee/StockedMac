@@ -349,7 +349,7 @@ final class LinkedSourceCompletionTests: XCTestCase {
         let store = LinkedSourceStore(directory: folder)
         let fake = FakePublisher()
         let origin = URL(string: "https://worker.example.test")!
-        let first = "https://worker.example.test/stocked/harvest/linked-recipes?pageSize=100"
+        let first = "https://worker.example.test/stocked/harvest/linked-recipes?pageSize=100&protocol=edition-v1"
         fake.set(first, .init(status: 404, mime: "application/json"))
         let none = try await LinkedCatalogueWalker.walk(origin: origin, store: store, fetch: fake.fetch, pageDelay: .zero)
         XCTAssertEqual(none, 0)
@@ -360,7 +360,7 @@ final class LinkedSourceCompletionTests: XCTestCase {
         let lowRow = low == Self.id ? Self.row() : Self.row(id: otherID, source: otherPage)
         let highRow = high == Self.id ? Self.row() : Self.row(id: otherID, source: otherPage)
         fake.set(first, .init(mime: "application/json", data: Self.pageJSON(rows: [lowRow], complete: false, next: low)))
-        fake.set(first + "&cursor=\(low)", .init(mime: "application/json", data: Self.pageJSON(rows: [highRow])))
+        fake.set(first + "&cursor=\(low)&edition=6f7da8c2-6307-48c6-a154-7764cbc4c44e", .init(mime: "application/json", data: Self.pageJSON(rows: [highRow])))
         let count = try await LinkedCatalogueWalker.walk(origin: origin, store: store, fetch: fake.fetch, pageDelay: .zero)
         XCTAssertEqual(count, 2)
         for (request, _, hosts) in fake.requests {
@@ -368,7 +368,52 @@ final class LinkedSourceCompletionTests: XCTestCase {
             XCTAssertNil(request.value(forHTTPHeaderField: "X-Stocked-Key"))
             XCTAssertTrue(hosts.isEmpty, "no redirects on the catalogue route")
         }
+        XCTAssertTrue(fake.urls.last?.contains("edition=6f7da8c2-6307-48c6-a154-7764cbc4c44e") == true)
         let rows = await store.rowCount()
         XCTAssertEqual(rows, 2)
+    }
+
+    func testWalkerRetriesATransientPageWithoutChangingItsURL() async throws {
+        let store = LinkedSourceStore(directory: folder)
+        let origin = URL(string: "https://worker.example.test")!
+        actor Attempts {
+            var urls: [URL] = []
+            func record(_ url: URL) -> Int { urls.append(url); return urls.count }
+        }
+        let attempts = Attempts()
+        let data = Self.pageJSON(rows: [Self.row()])
+        let fetch: LinkedFetch = { request, _, _ in
+            let index = await attempts.record(request.url!)
+            if index == 1 { throw URLError(.timedOut) }
+            return LinkedFetchResponse(finalURL: request.url!, status: 200, mimeType: "application/json", data: data)
+        }
+        let count = try await LinkedCatalogueWalker.walk(origin: origin, store: store, fetch: fetch, pageDelay: .zero)
+        XCTAssertEqual(count, 1)
+        let seen = await attempts.urls
+        XCTAssertEqual(seen.count, 2)
+        XCTAssertEqual(seen.first, seen.last)
+    }
+
+    func testFailedWalkIsRetriedWithoutWaitingTheFullInterval() async throws {
+        let store = LinkedSourceStore(directory: folder)
+        let fake = FakePublisher()
+        let origin = URL(string: "https://worker.example.test")!
+        fake.set("https://worker.example.test/stocked/harvest/linked-recipes?pageSize=100&protocol=edition-v1", .init(status: 500, mime: "application/json"))
+        _ = try? await LinkedCatalogueWalker.walk(origin: origin, store: store, fetch: fake.fetch, pageDelay: .zero)
+        let complete = await store.lastWalkAt()
+        let attempted = await store.lastWalkAttemptAt()
+        XCTAssertNil(complete, "only a complete walk starts the six-hour wait")
+        XCTAssertNotNil(attempted)
+    }
+}
+
+final class HTMLEntityDecodingTests: XCTestCase {
+    func testNamedAndNumericEntitiesDecode() {
+        XCTAssertEqual("Creamy Taco Corn Dip (TikTok &#8211; My Way)".htmlEntitiesDecoded,
+                       "Creamy Taco Corn Dip (TikTok \u{2013} My Way)")
+        XCTAssertEqual("Mom&#x2019;s &amp; Dad&rsquo;s".htmlEntitiesDecoded, "Mom\u{2019}s & Dad\u{2019}s")
+        XCTAssertEqual("&amp;#8211; stays literal".htmlEntitiesDecoded, "&#8211; stays literal")
+        XCTAssertEqual("No entities".htmlEntitiesDecoded, "No entities")
+        XCTAssertEqual("Bad &#99999999; kept".htmlEntitiesDecoded, "Bad &#99999999; kept")
     }
 }

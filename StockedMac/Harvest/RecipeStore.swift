@@ -73,6 +73,23 @@ actor RecipeStore {
         return recipe
     }
 
+    func saveQueueReview(_ edited: RecipeDraft, expectedUpdatedAt: Date) throws -> RecipeDraft {
+        try loadIfNeeded()
+        guard let index = recipes.firstIndex(where: { $0.id == edited.id }),
+              recipes[index].updatedAt == expectedUpdatedAt else {
+            throw CompanionError.persistence("This recipe changed. Reopen it before saving.")
+        }
+        let previous = recipes[index]
+        var revised = previous
+        revised.title = RecipeTitlePolicy.cleaned(edited.title)
+        revised.ingredientSections = edited.ingredientSections
+        revised.updatedAt = .now
+        revised.refreshFingerprint()
+        recipes[index] = revised
+        do { try persist() } catch { recipes[index] = previous; throw error }
+        return revised
+    }
+
     /// Merges one draft into the in-memory array without touching disk.
     ///
     /// Split out from `upsert` so a batch can pay for exactly one file write instead of
