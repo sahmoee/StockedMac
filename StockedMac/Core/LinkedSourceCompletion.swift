@@ -316,11 +316,7 @@ nonisolated enum LinkedRecipePageParser {
 
     static func clean(_ raw: String) -> String {
         var s = raw.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-        let entities = ["&amp;": "&", "&quot;": "\"", "&#39;": "'", "&apos;": "'", "&lt;": "<", "&gt;": ">",
-                        "&nbsp;": " ", "&#x27;": "'", "&rsquo;": "\u{2019}", "&lsquo;": "\u{2018}",
-                        "&rdquo;": "\u{201D}", "&ldquo;": "\u{201C}", "&ndash;": "\u{2013}", "&mdash;": "\u{2014}",
-                        "&deg;": "\u{00B0}"]
-        for (k, v) in entities { s = s.replacingOccurrences(of: k, with: v) }
+        s = s.htmlEntitiesDecoded
         s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         return String(s.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
     }
@@ -458,7 +454,9 @@ actor LinkedSourceStore {
         var approved: Set<String> = []
         var completed: [String: LinkedCompletion] = [:]
         var attempts: [String: Attempt] = [:]
+        /// Last complete walk. A failed walk only sets `lastWalkAttemptAt`, so it is retried soon.
         var lastWalkAt: Date?
+        var lastWalkAttemptAt: Date?
     }
 
     static let maxRows = 20_000
@@ -520,8 +518,9 @@ actor LinkedSourceStore {
         save()
     }
 
-    func noteWalkAttempt(at date: Date = Date()) { loadIfNeeded(); state.lastWalkAt = date; save() }
+    func noteWalkAttempt(at date: Date = Date()) { loadIfNeeded(); state.lastWalkAttemptAt = date; save() }
     func lastWalkAt() -> Date? { loadIfNeeded(); return state.lastWalkAt }
+    func lastWalkAttemptAt() -> Date? { loadIfNeeded(); return state.lastWalkAttemptAt }
 
     /// Managed tombstones from either route. Deletes metadata, completed content and photo.
     @discardableResult
@@ -614,14 +613,19 @@ actor LinkedSourceStore {
     func isWithdrawn(_ id: String) -> Bool { loadIfNeeded(); return state.tombstones.contains(id) }
 
     /// Only recipes with both directions and a verified photo on disk.
-    func completedRecipes(matching query: String? = nil, limit: Int = .max) -> [LinkedCompletedRecipe] {
+    /// `includePhotoBytes: false` checks the photo file without reading it; lists show it by file URL.
+    func completedRecipes(matching query: String? = nil, limit: Int = .max,
+                          includePhotoBytes: Bool = true) -> [LinkedCompletedRecipe] {
         loadIfNeeded()
         var out: [LinkedCompletedRecipe] = []
         for (id, completion) in state.completed.sorted(by: { $0.key < $1.key }) {
             guard out.count < limit, let row = state.rows[id], !state.tombstones.contains(id),
                   !state.approved.contains(id), !completion.steps.isEmpty else { continue }
             if let query, !row.matches(query) { continue }
-            guard let url = photoURL(id), let photo = try? Data(contentsOf: url), !photo.isEmpty else { continue }
+            guard let url = photoURL(id) else { continue }
+            let photo = includePhotoBytes ? (try? Data(contentsOf: url)) ?? Data() : Data()
+            let size = includePhotoBytes ? photo.count : (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard size > 0 else { continue }
             out.append(LinkedCompletedRecipe(row: row, completion: completion, photo: photo))
         }
         return out
@@ -714,7 +718,7 @@ nonisolated enum LinkedCatalogueWalker {
     /// metadata is replaced only after the final page. A missing route (404) changes nothing.
     @discardableResult
     static func walk(origin: URL, store: LinkedSourceStore, fetch: LinkedFetch = LinkedSourceTransport.live,
-                     maxPages: Int = 40, pageDelay: Duration = .milliseconds(500)) async throws -> Int {
+                     maxPages: Int = LinkedSourceStore.maxRows / 100, pageDelay: Duration = .milliseconds(500)) async throws -> Int {
         guard var base = URLComponents(url: origin, resolvingAgainstBaseURL: false),
               base.scheme == "https", base.user == nil, base.password == nil, base.host != nil else { throw URLError(.badURL) }
         base.path = LinkedSourcePolicy.routePath
@@ -726,10 +730,16 @@ nonisolated enum LinkedCatalogueWalker {
             try Task.checkCancellation()
             var parts = base
             parts.queryItems = [URLQueryItem(name: "pageSize", value: "100")]
+            let pinnedEdition = revision.flatMap { value in
+                UUID(uuidString: value)?.uuidString.lowercased() == value ? value : nil
+            }
+            if cursor == nil || pinnedEdition != nil {
+                parts.queryItems?.append(URLQueryItem(name: "protocol", value: "edition-v1"))
+            }
             if let cursor { parts.queryItems?.append(URLQueryItem(name: "cursor", value: cursor)) }
+            if let pinnedEdition { parts.queryItems?.append(URLQueryItem(name: "edition", value: pinnedEdition)) }
             guard let url = parts.url else { throw URLError(.badURL) }
-            let response = try await fetch(LinkedSourceTransport.request(url, accept: "application/json", timeout: 20),
-                                           LinkedSourcePolicy.maxPageBytes, [])
+            let response = try await readPage(url, fetch: fetch)
             if index == 0, response.status == 404 { return 0 }
             guard response.status == 200, response.finalURL == url,
                   response.mimeType?.lowercased() == "application/json" else { throw URLError(.badServerResponse) }
@@ -746,6 +756,24 @@ nonisolated enum LinkedCatalogueWalker {
             try await Task.sleep(for: pageDelay)
         }
         throw URLError(.dataLengthExceedsMaximum)
+    }
+
+    /// A transient page failure retries the exact pinned URL. HTTP 409, 429
+    /// and identity/format problems never mix pages or bypass service limits.
+    private static func readPage(_ url: URL, fetch: LinkedFetch) async throws -> LinkedFetchResponse {
+        let request = LinkedSourceTransport.request(url, accept: "application/json", timeout: 20)
+        for attempt in 0...2 {
+            try Task.checkCancellation()
+            do {
+                let result = try await fetch(request, LinkedSourcePolicy.maxPageBytes, [])
+                if attempt == 2 || ![500, 502, 503, 504].contains(result.status) { return result }
+            } catch let error as URLError where attempt < 2 &&
+                [.timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed].contains(error.code) {
+                // Data and cursor are untouched until a complete response is validated.
+            }
+            try await Task.sleep(for: .milliseconds(attempt == 0 ? 250 : 500))
+        }
+        throw URLError(.badServerResponse)
     }
 }
 

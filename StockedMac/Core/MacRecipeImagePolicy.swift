@@ -48,8 +48,12 @@ nonisolated enum MacRecipeImagePolicy {
 
     static func isUsable(_ data: Data?) -> Bool {
         guard let data, data.count > 4_096,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) > 0,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        return hasUsableDimensions(source)
+    }
+
+    private static func hasUsableDimensions(_ source: CGImageSource) -> Bool {
+        guard CGImageSourceGetCount(source) > 0,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int else { return false }
@@ -59,8 +63,9 @@ nonisolated enum MacRecipeImagePolicy {
     /// Catalogue approval validates complete locally cached photo bytes without
     /// another network fetch. Decode only a bounded thumbnail to cap memory.
     static func isVerifiedCatalogueImage(_ data: Data) -> Bool {
-        guard data.count <= 12_000_000, isUsable(data),
+        guard (4_097...12_000_000).contains(data.count),
               let source = CGImageSourceCreateWithData(data as CFData, nil),
+              hasUsableDimensions(source),
               CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return false }
         // ImageIO can salvage some truncated JPEGs and still report complete.
         if (CGImageSourceGetType(source) as String?) == "public.jpeg",

@@ -1869,9 +1869,7 @@ nonisolated struct HarvestWorkerParser {
         text = text.replacingOccurrences(of: #"(?i)<(br|/p|/div|/li|/tr|/h[1-6])\s*/?>"#,
                                          with: "\n", options: .regularExpression)
         text = text.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-        let entities = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
-                        "&quot;": "\"", "&#39;": "'", "&rsquo;": "\u{2019}", "&frac12;": "½"]
-        for (entity, value) in entities { text = text.replacingOccurrences(of: entity, with: value) }
+        text = text.htmlEntitiesDecoded
         // Collapse runs of spaces/blank lines the tag removal leaves behind.
         text = text.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
         text = text.replacingOccurrences(of: #"\n[ \t]*\n[ \t\n]*"#, with: "\n\n", options: .regularExpression)
@@ -2168,11 +2166,7 @@ nonisolated struct HeuristicRecipeParser {
     /// Tags stripped, entities decoded, whitespace collapsed.
     static func plainText(_ fragment: String) -> String {
         var text = fragment.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-        let entities = ["&amp;": "&", "&quot;": "\"", "&#39;": "'", "&apos;": "'",
-                        "&nbsp;": " ", "&lt;": "<", "&gt;": ">", "&#8217;": "'", "&#8211;": "-"]
-        for (entity, replacement) in entities {
-            text = text.replacingOccurrences(of: entity, with: replacement)
-        }
+        text = text.htmlEntitiesDecoded
         return text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }

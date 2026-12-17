@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Observation
 
 /// The shared catalogue is a read-only mirror, not part of the Mac's household or
@@ -13,6 +14,7 @@ final class MacPublicRecipeSync {
     private(set) var pagesLoaded = 0
     private(set) var rejectedCount = 0
     private(set) var catalogueRecipes: [MacApprovedCatalogueRecipe] = []
+    private(set) var catalogueSourceIdentities: Set<String> = []
     /// Cheap observation trigger for consumers with their own search/display index.
     private(set) var catalogueGeneration = 0
     private struct VisibleKey: Equatable {
@@ -100,6 +102,9 @@ final class MacPublicRecipeSync {
             // An approved original always wins over a locally completed linked row.
             let completed = (linked?.completed ?? []).filter { rows[$0.catalogueID] == nil }
             catalogueRecipes = (Array(rows.values) + completed).sorted { $0.catalogueID < $1.catalogueID }
+            catalogueSourceIdentities = Set(catalogueRecipes.compactMap {
+                MacLocalCatalogueProjection.sourceIdentity($0.recipe.sourceURL)
+            })
             catalogueGeneration &+= 1
         }
         lastCompleteCount = cache.committed?.rows.count
@@ -192,6 +197,208 @@ nonisolated struct MacApprovedCatalogueRecipe: Identifiable, Codable, Sendable {
     /// True for a linked row completed on this Mac; never cached, queued or shared.
     var linkedLocal: Bool? = nil
     var id: String { catalogueID }
+}
+
+/// Local cache entries are display-only and do not imply server approval.
+nonisolated enum MacLocalCatalogueProjection {
+    static func sourceIdentity(_ raw: String?) -> String? {
+        guard let raw, let url = CooklangFederationPolicy.publicURL(raw),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        parts.scheme = parts.scheme?.lowercased()
+        if let host = parts.host?.lowercased() {
+            parts.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        }
+        if parts.port == 443 { parts.port = nil }
+        parts.fragment = nil
+        parts.queryItems = parts.queryItems?.filter {
+            let name = $0.name.lowercased()
+            return !name.hasPrefix("utm_") && !["fbclid", "gclid", "ref"].contains(name)
+        }
+        if parts.queryItems?.isEmpty == true { parts.queryItems = nil }
+        if parts.path.count > 1 && parts.path.hasSuffix("/") { parts.path.removeLast() }
+        return parts.string
+    }
+
+    static func rows(_ recipes: [UserRecipe], excludingSources: [String], excludingIDs: Set<UUID>, prefix: String = "cached-") -> [MacApprovedCatalogueRecipe] {
+        var seenURLs = Set(excludingSources.compactMap(sourceIdentity))
+        var seenIDs = excludingIDs
+        var result: [MacApprovedCatalogueRecipe] = []
+        // The same cache yields the same representative irrespective of order on disk.
+        for recipe in recipes.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
+            guard !Task.isCancelled else { return [] }
+            guard !recipe.belongsToMyCollection, recipe.portableSource == nil,
+                  !recipe.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !recipe.ingredients.isEmpty, !recipe.instructions.isEmpty,
+                  let url = sourceIdentity(recipe.sourceURL),
+                  !seenIDs.contains(recipe.id), !seenURLs.contains(url) else { continue }
+            seenIDs.insert(recipe.id)
+            seenURLs.insert(url)
+            result.append(.init(catalogueID: prefix + recipe.id.uuidString, recipe: recipe, totalTime: nil, linkedLocal: true))
+        }
+        return result
+    }
+}
+
+/// Verified immutable generation staged by the private companion transport. Not
+/// a kitchen or importer store: no saves, publication, or live-file replacement.
+nonisolated enum MacPrivateCatalogueMirror {
+    struct Snapshot: Sendable {
+        let generation: UUID
+        let recipes: [UserRecipe]
+        let rows: [MacApprovedCatalogueRecipe]
+
+        init(generation: UUID, recipes: [UserRecipe]) {
+            self.generation = generation
+            self.recipes = recipes
+            self.rows = MacLocalCatalogueProjection.rows(recipes, excludingSources: [], excludingIDs: [], prefix: "mirror-")
+        }
+    }
+    private struct Manifest: Decodable {
+        let schemaVersion: Int
+        let generation: String
+        let recipesSHA256: String
+        let harvestSHA256: String
+    }
+
+    static var root: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("com.sowens.StockedMac", isDirectory: true)
+            .appendingPathComponent("PrivateCatalogueMirror", isDirectory: true)
+    }
+
+    static func read(root: URL, after old: UUID?) -> Snapshot? {
+        guard directory(root), let stamp = bytes(root.appendingPathComponent("current.json"), max: 4_096),
+              let m = try? JSONDecoder().decode(Manifest.self, from: stamp),
+              m.schemaVersion == 1, let gen = UUID(uuidString: m.generation), gen != old else { return nil }
+        let folder = root.appendingPathComponent(m.generation, isDirectory: true)
+        guard directory(folder),
+              let recipes = bytes(folder.appendingPathComponent("recipes.json"), max: 128 * 1024 * 1024),
+              let harvest = bytes(folder.appendingPathComponent("harvest-recipes.json"), max: 128 * 1024 * 1024),
+              digest(recipes) == m.recipesSHA256, digest(harvest) == m.harvestSHA256,
+              let library = try? JSONDecoder().decode([UserRecipe].self, from: recipes),
+              let drafts = try? JSONCoding.decoder().decode([RecipeDraft].self, from: harvest),
+              library.count <= 25_000, drafts.count <= 25_000,
+              bytes(root.appendingPathComponent("current.json"), max: 4_096) == stamp else { return nil }
+        let candidates = drafts.compactMap { d -> (recipe: UserRecipe, photo: URL)? in
+            guard !Task.isCancelled, d.reviewState != .rejected,
+                  !d.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let source = [d.source.canonicalURL, d.source.url]
+                .compactMap({ $0 }).first(where: { MacLocalCatalogueProjection.sourceIdentity($0) != nil })
+                else { return nil }
+            var r = UserRecipe(title: d.title)
+            r.id = d.id
+            r.dateCreated = d.createdAt
+            r.updatedAt = d.updatedAt.timeIntervalSince1970 * 1_000
+            let times = d.times.normalized()
+            r.prepTime = times.prepMinutes.map { "\($0) min" } ?? ""
+            r.cookTime = (times.cookMinutes ?? times.totalMinutes).map { "\($0) min" } ?? ""
+            r.sourceURL = source
+            r.sourceName = d.source.attribution ?? d.source.host
+            r.description = d.summary ?? ""
+            r.cuisine = d.cuisines.first ?? ""
+            r.tags = d.keywords + d.diets
+            r.categories = d.categories
+            r.ingredients = d.ingredientSections.flatMap(\.items).enumerated().map { index, item in
+                let b = Array(SHA256.hash(data: Data("\(d.id.uuidString):\(index)".utf8)))
+                let id = UUID(uuid: (b[0], b[1], b[2], b[3], b[4], b[5], (b[6] & 0xf) | 0x80, b[7],
+                                     (b[8] & 0x3f) | 0x80, b[9], b[10], b[11], b[12], b[13], b[14], b[15]))
+                return RecipeIngredient(id: id, name: item.name ?? item.raw,
+                                 amount: [item.quantityText ?? item.quantity.map { String($0) }, item.unit].compactMap { $0 }.joined(separator: " "),
+                                 quantity: item.quantity, unit: item.unit, prep: item.preparation)
+            }
+            r.ingredients = r.ingredients.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            r.instructions = d.instructionSections.flatMap(\.steps).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard r.ingredients.count >= 2, !r.instructions.isEmpty,
+                  let photo = checkedPhotoURL(root: root, name: d.image?.localPath.map { URL(fileURLWithPath: $0).lastPathComponent }) else { return nil }
+            if let servings = d.servings, servings.isFinite, (1...10_000).contains(servings) { r.servings = Int(servings.rounded()) }
+            r.imageURL = photo.absoluteString
+            r.collectionSavedByUser = false
+            return (r, photo)
+        }
+        guard !Task.isCancelled else { return nil }
+        let verified = validatedPhotos(candidates.map(\.photo), root: root)
+        let imported = candidates.compactMap { verified.contains($0.photo) ? $0.recipe : nil }
+        let importedSources = Set(imported.compactMap { MacLocalCatalogueProjection.sourceIdentity($0.sourceURL) })
+        let normalized = library.compactMap { value -> UserRecipe? in
+            guard let source = MacLocalCatalogueProjection.sourceIdentity(value.sourceURL), !importedSources.contains(source) else { return nil }
+            var copy = value
+            copy.collectionSavedByUser = false
+            copy.portableSource = nil
+            copy.imageData = nil
+            copy.imageURL = copy.imageURL.flatMap { CooklangFederationPolicy.publicURL($0)?.absoluteString }
+            return copy
+        }
+        guard !Task.isCancelled, bytes(root.appendingPathComponent("current.json"), max: 4_096) == stamp else { return nil }
+        let snapshot = Snapshot(generation: gen, recipes: imported + normalized)
+        guard !Task.isCancelled, bytes(root.appendingPathComponent("current.json"), max: 4_096) == stamp else { return nil }
+        return snapshot
+    }
+
+    /// Keep the existing byte/thumbnail checks, once per distinct file, with at
+    /// most four concurrent decodes and no retained photo bytes.
+    private static func validatedPhotos(_ urls: [URL], root: URL) -> Set<URL> {
+        let paths = Array(Set(urls))
+        let workers = min(paths.count, 4)
+        guard workers > 0 else { return [] }
+        let result = VerifiedPhotoSet()
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            var local: Set<URL> = []
+            for index in stride(from: worker, to: paths.count, by: workers) {
+                let url = paths[index]
+                if autoreleasepool(invoking: { photoBytes(url, root: root) != nil }) {
+                    local.insert(url)
+                }
+            }
+            result.add(local)
+        }
+        return result.snapshot
+    }
+
+    private final class VerifiedPhotoSet: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls: Set<URL> = []
+        func add(_ found: Set<URL>) { lock.withLock { urls.formUnion(found) } }
+        var snapshot: Set<URL> { lock.withLock { urls } }
+    }
+
+    static func checkedPhotoURL(root: URL, name: String?) -> URL? {
+        guard let name, name.utf8.count <= 180,
+              name.range(of: #"^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(jpg|jpeg|png|webp|heic)$"#, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        let folder = root.appendingPathComponent("Images", isDirectory: true)
+        guard directory(root), directory(folder) else { return nil }
+        let url = folder.appendingPathComponent(name)
+        return safeFile(url, max: 20 * 1024 * 1024) ? url : nil
+    }
+
+    static func photoBytes(_ candidate: URL, root: URL) -> Data? {
+        guard candidate.isFileURL, let checked = checkedPhotoURL(root: root, name: candidate.lastPathComponent),
+              checked.path == candidate.path, let data = bytes(checked, max: 20 * 1024 * 1024),
+              MacRecipeImagePolicy.isVerifiedCatalogueImage(data) else { return nil }
+        return data
+    }
+
+    private static func directory(_ path: URL) -> Bool {
+        guard let values = try? path.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+        return values.isDirectory == true && values.isSymbolicLink == false && ownerOnly(path)
+    }
+    private static func ownerOnly(_ path: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path.path),
+              let mode = attrs[.posixPermissions] as? NSNumber,
+              let uid = attrs[.ownerAccountID] as? NSNumber else { return false }
+        return mode.intValue & 0o077 == 0 && uid.uint32Value == geteuid()
+    }
+    private static func safeFile(_ path: URL, max: Int) -> Bool {
+        guard let values = try? path.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              let size = values.fileSize, (1...max).contains(size) else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink == false && ownerOnly(path)
+    }
+    private static func bytes(_ path: URL, max: Int) -> Data? {
+        guard safeFile(path, max: max), let file = try? FileHandle(forReadingFrom: path) else { return nil }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: max + 1), (1...max).contains(data.count) else { return nil }
+        return data
+    }
+    private static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 }
 
 nonisolated struct MacApprovedCataloguePage: Sendable {

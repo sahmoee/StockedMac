@@ -24,6 +24,36 @@ import ImageIO
 import Security
 import LocalAuthentication
 
+/// A narrowly scoped local opt-out marker for private replica rows. Never read or
+/// transmit recipe bodies here. The catch-up marker is a fallback for pre-manifest images.
+nonisolated enum HarvestReplicaPublicationPolicy {
+    private struct Manifest: Decodable { let schemaVersion: Int; let recipeIDs: [UUID] }
+
+    static func ids(at path: URL) -> Set<UUID> {
+        guard let info = try? path.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink == false,
+              let size = info.fileSize, (1...900_000).contains(size),
+              let mode = (try? FileManager.default.attributesOfItem(atPath: path.path))?[.posixPermissions] as? NSNumber,
+              (mode.intValue & 0o077) == 0,
+              let data = try? Data(contentsOf: path), data.count == size,
+              let decoded = try? JSONDecoder().decode(Manifest.self, from: data),
+              decoded.schemaVersion == 1, decoded.recipeIDs.count <= 20_000 else { return [] }
+        return Set(decoded.recipeIDs)
+    }
+
+    static func blocks(_ draft: RecipeDraft, ids: Set<UUID>) -> Bool {
+        blocks(id: draft.id, localPhoto: draft.image?.localPath, ids: ids)
+    }
+
+    static func blocks(id: UUID, localPhoto: String?, ids: Set<UUID>) -> Bool {
+        if ids.contains(id) { return true }
+        guard let localPhoto else { return false }
+        let url = URL(fileURLWithPath: localPhoto)
+        return url.lastPathComponent.hasPrefix("imac-catchup-")
+            || url.deletingLastPathComponent().lastPathComponent == "iMacCatalogueCatchup"
+    }
+}
+
 @MainActor
 enum HarvestCloudSync {
 
@@ -94,14 +124,21 @@ enum HarvestCloudSync {
     /// A linked record is not eligible for delivery until this importer has a cached,
     /// meaningful photo from the publisher. Only metadata, never the photo, is sent.
     static func verifiedLinkedPayload(for draft: RecipeDraft) -> [String: Any]? {
-        guard let row = linkedPayload(for: draft), let image = draft.image,
+        // The standards checklist (title, ingredients and amounts, method, clean text, photo) gates sharing.
+        guard draft.standards.requiredPassed, let row = linkedPayload(for: draft),
+              verifiesLinkedPhoto(draft) else { return nil }
+        return row
+    }
+
+    nonisolated static func verifiesLinkedPhoto(_ draft: RecipeDraft) -> Bool {
+        guard let image = draft.image,
               MacRecipeImagePolicy.isLikelyRecipeImageURL(image.originalURL, sourceURL: draft.source.url),
-              let path = image.localPath else { return nil }
+              let path = image.localPath else { return false }
         let file = URL(fileURLWithPath: path)
         guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
               (4_097...12_000_000).contains(size), let data = try? Data(contentsOf: file),
-              MacRecipeImagePolicy.isVerifiedCatalogueImage(data) else { return nil }
-        return row
+              MacRecipeImagePolicy.isVerifiedCatalogueImage(data) else { return false }
+        return true
     }
 
     struct MobileLink: Decodable, Equatable, Identifiable, Sendable {
@@ -252,11 +289,69 @@ enum HarvestCloudSync {
         return token
     }
 
-    private static func pushImporterDraft(_ draft: RecipeDraft, rightsReference: String, originalPhoto: Data, base: URL, token: String) async throws {
+    static func reviewedInboxDraft(_ row: MacInterchangeRecipe) throws -> RecipeDraft {
+        guard row.contentProblems.isEmpty, row.publicationProblems.isEmpty,
+              let url = CooklangFederationPolicy.publicURL(row.sourceURL), let host = url.host,
+              url.query == nil, url.fragment == nil else {
+            throw MacServiceError.invalidRequest("A complete recipe and its public source are required.")
+        }
+        let items = row.ingredients.compactMap { $0.nilIfBlank }.map {
+            IngredientParser().parseItem(IngredientItem(raw: $0))
+        }
+        return RecipeDraft(id: row.id, title: row.title, summary: row.summary.nilIfBlank,
+            source: HarvestSource(url: url.absoluteString, canonicalURL: nil, host: host,
+                                  author: row.author.nilIfBlank, attribution: row.sourceName.nilIfBlank ?? host),
+            image: RecipeImage(originalURL: row.imageURL, localPath: nil),
+            ingredientSections: [.init(name: nil, items: items)],
+            instructionSections: [.init(name: nil, steps: row.instructions.compactMap { $0.nilIfBlank })],
+            yield: row.yield.nilIfBlank,
+            servings: MacRecipeInterchangeAdapter.servingCount(from: row.yield).map(Double.init),
+            cuisines: row.cuisines, categories: row.categories, keywords: row.tags,
+            parser: "reviewed-inbox", sourceFingerprint: url.absoluteString)
+    }
+
+    /// Shared Catalogue publishing never asks for a license, a rights note or a
+    /// permission checkbox — Key removed that gate on 2026-12-16 and it must not come back.
+    /// Recipes keep their source credit. A blank reference falls back to this default.
+    /// Guarded by PresentationTests/PublishingNoLicenseGateTests.swift.
+    static let defaultCatalogueRightsReference = "Source credited in Stocked"
+
+    static func catalogueRightsReference(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = trimmed.isEmpty ? defaultCatalogueRightsReference : trimmed
+        guard value.utf8.count <= 512,
+              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return value
+    }
+
+    static func publishReviewedInbox(_ row: MacInterchangeRecipe, rightsReference: String, photo: Data) async throws {
+        guard MacWorkerClient.isConfigured, let base = MacWorkerClient.endpoint,
+              base.scheme == "https", base.user == nil, base.password == nil,
+              base.query == nil, base.fragment == nil, let token = publisherToken() else {
+            throw MacServiceError.notConfigured("Shared Catalogue publishing on this Mac")
+        }
+        let draft = try reviewedInboxDraft(row)
+        try await pushImporterDraft(draft, rightsReference: rightsReference, originalPhoto: photo,
+                                    base: base, token: token, photoCredit: row.imageCredit.nilIfBlank)
+    }
+
+    static func reviewedCatalogueBody(_ draft: RecipeDraft, rightsReference: String,
+                                      originalPhoto: Data, photoCredit: String? = nil) throws -> (body: Data, digest: String) {
+        guard let rights = catalogueRightsReference(rightsReference), draft.reviewState != .rejected,
+              draft.exportProblems.isEmpty,
+              draft.ingredientSections.flatMap(\.items).contains(where: { $0.raw.nilIfBlank != nil }),
+              draft.instructionSections.flatMap(\.steps).contains(where: { $0.nilIfBlank != nil }),
+              MacRecipeImagePolicy.isVerifiedCatalogueImage(originalPhoto) else {
+            throw MacServiceError.invalidRequest("A complete recipe and a verified photo are required.")
+        }
         var recipe = payload(for: draft)
         // Only the reviewed recipe and a clean copy of its reviewed photo can leave the Mac.
         recipe.removeValue(forKey: "image")
-        guard let image = recipe["imageURL"] as? String,
+        if let photoCredit { recipe["imageAttribution"] = String(photoCredit.prefix(512)) }
+        guard let original = recipe["sourceURL"] as? String,
+              let originalURL = CooklangFederationPolicy.publicURL(original),
+              originalURL.query == nil, originalURL.fragment == nil,
+              let image = recipe["imageURL"] as? String,
               let url = CooklangFederationPolicy.publicURL(image),
               MacRecipeImagePolicy.isLikelyRecipeImageURL(image, sourceURL: recipe["sourceURL"] as? String),
               url.query == nil, url.fragment == nil else {
@@ -270,14 +365,21 @@ enum HarvestCloudSync {
         }
         let digest = SHA256.hash(data: photo).map { String(format: "%02x", $0) }.joined()
         let body: [String: Any] = ["schemaVersion": 2, "recipe": recipe, "rehostingApproved": true,
-                                   "rightsReference": rightsReference, "photoJPEG": photo.base64EncodedString()]
+                                   "rightsReference": rights, "photoJPEG": photo.base64EncodedString()]
+        return (try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]), digest)
+    }
+
+    private static func pushImporterDraft(_ draft: RecipeDraft, rightsReference: String, originalPhoto: Data,
+                                          base: URL, token: String, photoCredit: String? = nil) async throws {
+        let prepared = try reviewedCatalogueBody(draft, rightsReference: rightsReference,
+                                                 originalPhoto: originalPhoto, photoCredit: photoCredit)
         var request = URLRequest(url: base.appendingPathComponent("harvest/managed-approved-cache"))
         request.httpMethod = "POST"
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         MacBuildConfig.authorizeWorkerRequest(&request)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        request.httpBody = prepared.body
         let (data, response) = try await URLSession.shared.data(for: request, delegate: CatalogueNoRedirects())
         guard let http = response as? HTTPURLResponse else {
             throw MacServiceError.malformedResponse("The catalogue did not respond.")
@@ -288,7 +390,7 @@ enum HarvestCloudSync {
         guard let receipt = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               receipt["ok"] as? Bool == true,
               receipt["schemaVersion"] as? Int == 2, receipt["stored"] as? Int == 1,
-              receipt["photoDigest"] as? String == digest else {
+              receipt["photoDigest"] as? String == prepared.digest else {
             throw MacServiceError.malformedResponse("The catalogue did not confirm the recipe.")
         }
     }
@@ -482,8 +584,14 @@ enum HarvestCloudSync {
             "ingredients": draft.ingredientSections.flatMap(\.items).map { item -> [String: Any] in
                 let quantity = item.quantityText?.nilIfBlank
                     ?? item.quantity.map { $0 == $0.rounded() ? String(Int($0)) : String($0) }
-                let amount = [quantity, item.unit].compactMap(\.self).joined(separator: " ")
-                return ["name": item.name?.nilIfBlank ?? item.raw, "amount": amount]
+                let unit = item.unit.flatMap { unit in quantity?.localizedCaseInsensitiveContains(unit) == true ? nil : unit }
+                let amount = [quantity, unit].compactMap { $0 }.joined(separator: " ")
+                var name = item.name?.nilIfBlank ?? item.raw
+                if item.name?.nilIfBlank != nil {
+                    if let preparation = item.preparation?.nilIfBlank { name += ", " + preparation }
+                    if let notes = item.notes?.nilIfBlank { name += " (" + notes + ")" }
+                }
+                return ["name": name, "amount": amount]
             },
             "instructions": draft.instructionSections.flatMap(\.steps).filter { !$0.isEmpty },
             "sourceURL": draft.source.canonicalURL?.nilIfBlank ?? draft.source.url,
@@ -592,7 +700,7 @@ enum HarvestCloudSync {
         return nil
     }
 
-    private static func downsampledJPEG(_ data: Data, toAtMost limit: Int) -> Data? {
+    nonisolated static func downsampledJPEG(_ data: Data, toAtMost limit: Int) -> Data? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         for edge in [1000, 800, 600, 450] as [Int] {
             let options: [CFString: Any] = [

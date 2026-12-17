@@ -18,6 +18,9 @@ struct MacHouseholdView: View {
     @Environment(MacHouseholdSync.self) private var sync
     @Environment(\.colorScheme) private var scheme
 
+    @State private var apple = QuickHouseholdAppleFlow()
+    @State private var mergeCode = ""
+    @State private var mergeMessage: String?
     @State private var joinCode = ""
     @State private var joinName = ""
     @State private var createName = ""
@@ -25,7 +28,7 @@ struct MacHouseholdView: View {
     @State private var working = false
     @State private var problem: String?
     @State private var confirmLeave = false
-    @State private var confirmRegenerate = false
+    @State private var activeInviteCode: String?
     @State private var justCopied = false
 
     var body: some View {
@@ -37,6 +40,7 @@ struct MacHouseholdView: View {
                     joinedCard
                     membersCard
                     whatSyncsCard
+                    mergeCard
                     dangerCard
                 } else {
                     joinCard
@@ -53,6 +57,10 @@ struct MacHouseholdView: View {
             nameDraft = sync.memberName
             if joinName.isEmpty { joinName = defaultName }
             if createName.isEmpty { createName = defaultName }
+        }
+        .task(id: currentDeviceIsOwner ? sync.code : "") {
+            activeInviteCode=nil
+            await refreshInvite(rotating:false)
         }
         .alert("That didn't work", isPresented: Binding(get: { problem != nil },
                                                         set: { if !$0 { problem = nil } })) {
@@ -90,12 +98,12 @@ struct MacHouseholdView: View {
     private var joinCard: some View {
         MacCard(title: "Join a household", systemImage: "person.badge.key") {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Enter the household code from your phone, or paste an invite link.")
+                Text("Enter the four-character code from Stocked on your phone. Older invitation links also work.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 8) {
-                    TextField("Code or invite link", text: $joinCode)
+                    TextField("Household code", text: $joinCode)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 15, weight: .medium, design: .monospaced))
                         .frame(minWidth: 160, maxWidth: .infinity)
@@ -116,9 +124,15 @@ struct MacHouseholdView: View {
         }
     }
 
+    private var quickEntry: String? {
+        let value=joinCode.trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
+        guard value.count == 4, QuickHouseholdTransport.code(value) == value else { return nil }
+        return value
+    }
+
     private var canJoin: Bool {
-        !MacHouseholdInvite.parse(joinCode).code.isEmpty
-        && !joinName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        (quickEntry != nil || !MacHouseholdInvite.parse(joinCode).code.isEmpty)
+            && !joinName.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
     }
 
     private var createCard: some View {
@@ -149,15 +163,6 @@ struct MacHouseholdView: View {
                 bullet("Edits win by whoever saved last, so two people editing the same "
                      + "item settle on one answer rather than fighting.")
                 bullet("Nothing leaves this Mac until you join. Until then it's a local list.")
-                if !MacBuildConfig.isWorkerConfigured {
-                    Divider().padding(.vertical, 2)
-                    Label("Sharing isn't configured in this build, so joining will fail. "
-                        + "See the README for the one setting it needs.",
-                          systemImage: "exclamationmark.triangle")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
         }
     }
@@ -175,20 +180,29 @@ struct MacHouseholdView: View {
 
     // MARK: - Joined
 
+    private var currentDeviceIsOwner: Bool {
+        sync.members.contains(where: { $0.id == sync.memberID && $0.role == .owner })
+    }
+
     private var joinedCard: some View {
         MacCard(title: "This kitchen", systemImage: "qrcode") {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(sync.code)
-                        .font(.system(size: 26, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(MacTheme.accent(dark: scheme == .dark))
-                        .textSelection(.enabled)
-                    Button(justCopied ? "Copied" : "Copy invitation") { copyCode() }
-                        .buttonStyle(.link)
-                    Spacer(minLength: 0)
+                if currentDeviceIsOwner {
+                    HStack(spacing: 10) {
+                        if let invitation=activeInviteCode {
+                            Text(invitation).font(.system(size: 26,weight:.semibold,design:.monospaced))
+                                .foregroundStyle(MacTheme.accent(dark:scheme == .dark)).textSelection(.enabled)
+                            Button(justCopied ? "Copied" : "Copy Code") { copyCode() }.buttonStyle(.link)
+                        }
+                        Button(activeInviteCode == nil ? "Generate Invite Code" : "Regenerate Code") {
+                            Task { await refreshInvite(rotating:true) }
+                        }.disabled(working)
+                    }
+                    Text("The invite code stays valid until you replace it.").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("This Mac syncs as a household member. Ask the owner for the invite code.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
-                Text("Share the code, or copy a single-use invitation link for each person joining.")
-                    .font(.callout).foregroundStyle(.secondary)
 
                 Divider()
 
@@ -257,7 +271,7 @@ struct MacHouseholdView: View {
 
     private var lastPulledDescription: String {
         guard sync.lastPulledAt > 0 else { return "Nothing pulled down yet." }
-        let date = Date(timeIntervalSince1970: sync.lastPulledAt)
+        let date = Date(timeIntervalSince1970: sync.lastPulledAt / 1000)
         return "Last pulled \(Self.stamp.string(from: date))."
     }
 
@@ -359,67 +373,86 @@ struct MacHouseholdView: View {
         }
     }
 
-    private var dangerCard: some View {
-        MacCard(title: "Leaving and codes", systemImage: "exclamationmark.triangle") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Button("New code…") { confirmRegenerate = true }
-                        .disabled(working || !canManage)
-                    Text("Stops anyone with the old code getting back in. Everyone still in "
-                         + "the household keeps working.")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+    private var mergeCard: some View {
+        MacCard(title:"Connect to iPhone Household",systemImage:"arrow.triangle.merge") {
+            VStack(alignment:.leading,spacing:9) {
+                Text("Copy missing items to the iPhone household. The old household is kept, and both versions are backed up before the copy.")
+                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    TextField("Four-character code",text:$mergeCode).textFieldStyle(.roundedBorder)
+                        .fontDesign(.monospaced).frame(maxWidth:200)
+                        .onChange(of:mergeCode){ _,value in mergeCode=QuickHouseholdTransport.code(value) }
+                    Button("Connect and Merge") {
+                        guard mergeCode.count == 4 else { return }
+                        let entered=mergeCode
+                        Task {
+                            working=true
+                            problem=nil
+                            mergeMessage="Checking your household…"
+                            defer { working=false }
+                            do {
+                                let copied=try await sync.migrateHousehold(entry:entered,apple:apple,store:store) { waiting in
+                                    mergeMessage = waiting
+                                        ? "Look for the Sign in with Apple prompt. If it doesn’t appear, you can retry in one minute."
+                                        : "Finishing the household connection…"
+                                }
+                                mergeCode=""
+                                mergeMessage="Connected. Copied \(copied) records; both backups are kept."
+                            } catch {
+                                mergeMessage=nil
+                                problem=error.localizedDescription
+                            }
+                        }
+                    }.disabled(working || sync.status.isBusy || mergeCode.count != 4)
                 }
-                Divider()
-                HStack(spacing: 10) {
-                    Button("Leave household…", role: .destructive) { confirmLeave = true }
-                        .disabled(working)
-                    Text("This Mac keeps its own copy of everything, but stops sending and "
-                         + "receiving.")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                if let mergeMessage { Text(mergeMessage).foregroundStyle(.secondary) }
             }
-        }
-        .confirmationDialog("Give this household a new code?",
-                            isPresented: $confirmRegenerate) {
-            Button("Make a new code") { runRegenerate() }
-            Button("Cancel", role: .cancel) { }
-        } message: {
-            Text("Anyone who hasn't already joined will need the new one.")
-        }
-        .confirmationDialog("Leave this household?", isPresented: $confirmLeave) {
-            Button("Leave", role: .destructive) { runLeave() }
-            Button("Cancel", role: .cancel) { }
-        } message: {
-            Text("Everything currently on this Mac stays on this Mac. You can rejoin later "
-                 + "with a fresh invitation link.")
         }
     }
 
-    // MARK: - Actions
+    private var dangerCard: some View {
+        MacCard(title: "Leave household", systemImage: "exclamationmark.triangle") {
+            HStack(spacing: 10) {
+                Button("Leave household…",role:.destructive) { confirmLeave=true }.disabled(working)
+                Text("This Mac keeps its copy but stops sharing new changes.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .confirmationDialog("Leave this household?",isPresented:$confirmLeave) {
+            Button("Leave",role:.destructive) { runLeave() }
+            Button("Cancel",role:.cancel) { }
+        } message: { Text("You can rejoin later with the household’s current code.") }
+    }
+
+    private func refreshInvite(rotating: Bool) async {
+        guard currentDeviceIsOwner, !working else { return }
+        let id=sync.code
+        working=true
+        defer { working=false }
+        do {
+            let value=try await sync.ownerQuickCode(regenerate:rotating)
+            if !Task.isCancelled, id == sync.code { activeInviteCode=value; justCopied=false }
+        } catch {
+            if rotating && id == sync.code { problem=error.localizedDescription }
+        }
+    }
 
     private func copyCode() {
-        guard !working else { return }
-        Task {
-            working = true
-            defer { working = false }
-            guard let link = await sync.createInvite() else { problem = sync.status.message; return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(link, forType: .string)
-            justCopied = true
-            try? await Task.sleep(nanoseconds: 1_400_000_000)
-            justCopied = false
-        }
+        guard currentDeviceIsOwner, let invitation=activeInviteCode else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(invitation,forType:.string)
+        justCopied=true
     }
 
     private func runJoin() {
         guard canJoin, !working else { return }
         let code = joinCode
-        let name = joinName
+        let name = joinName.trimmingCharacters(in:.whitespacesAndNewlines)
+        let quick=quickEntry
         Task {
             working = true
-            let ok = await sync.join(code: code, as: name)
+            let ok: Bool
+            if let quick { ok=await sync.joinQuick(code:quick,as:name,apple:apple,into:store) }
+            else { ok=await sync.join(code:code,as:name) }
             if ok {
                 store.writerID = sync.memberID
                 nameDraft = sync.memberName
@@ -468,13 +501,6 @@ struct MacHouseholdView: View {
         }
     }
 
-    private func runRegenerate() {
-        Task {
-            working = true
-            if await sync.regenerateCode() == nil { problem = joinFailureMessage }
-            working = false
-        }
-    }
 
     private func runLeave() {
         Task {

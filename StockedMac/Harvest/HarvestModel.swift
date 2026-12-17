@@ -3,6 +3,58 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
+nonisolated enum RecipeQueueScanMode: String, CaseIterable, Identifiable, Sendable {
+    case previous = "Previous Scans"
+    case live = "Scan Now"
+
+    var id: Self { self }
+    var usesHistory: Bool { self == .previous }
+    var scansLive: Bool { self == .live }
+
+    static let sizes = [10, 25, 50, 75, 100, 150, 200, 250, 300, 400, 500]
+
+    static func goal(requested: Int, capacity: Int) -> Int {
+        min(max(0, capacity), min(max(1, requested), sizes.last ?? 500))
+    }
+
+    /// Interleave publishers so the per-host pacing rules remain in force without
+    /// making every worker wait on the first site.
+    static func roundRobinForImport(_ urls: [String]) -> [String] {
+        var order: [String] = []
+        var groups: [String: [String]] = [:]
+        var seen = Set<String>()
+        for url in urls {
+            guard seen.insert(url).inserted,
+                  let host = URL(string: url)?.host?.lowercased() else { continue }
+            if groups[host] == nil { order.append(host) }
+            groups[host, default: []].append(url)
+        }
+        var result: [String] = []
+        for index in 0..<(groups.values.map(\.count).max() ?? 0) {
+            for host in order {
+                if let rows = groups[host], rows.indices.contains(index) { result.append(rows[index]) }
+            }
+        }
+        return result
+    }
+
+    /// Include older reports too: the latest refresh may not contain still-unused results.
+    static func savedReports(in folder: URL, sourceIDs: Set<String>) -> [DiscoveryReport] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder,
+            includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        let decoder = JSONCoding.decoder()
+        var reports: [DiscoveryReport] = []
+        for file in files where file.pathExtension == "json" {
+            if Task.isCancelled { break }
+            guard let data = try? Data(contentsOf: file),
+                  let report = try? decoder.decode(DiscoveryReport.self, from: data),
+                  sourceIDs.contains(report.sourceID), !report.confirmed.isEmpty else { continue }
+            reports.append(report)
+        }
+        return reports.sorted { $0.finishedAt > $1.finishedAt }
+    }
+}
+
 private nonisolated struct ImportOutcome: Sendable {
     var url: String
     var detail: ImportOutcomeDetail?
@@ -114,7 +166,14 @@ final class HarvestModel {
 
     // MARK: - Observable state
 
-    var recipes: [RecipeDraft] = []
+    var recipes: [RecipeDraft] = [] {
+        didSet {
+            importedQueueSources = Set(recipes.flatMap {
+                [$0.source.canonicalURL, $0.source.url].compactMap(MacLocalCatalogueProjection.sourceIdentity)
+            })
+        }
+    }
+    private var importedQueueSources: Set<String> = []
     @ObservationIgnored private var coveragePlan = RecipeCoveragePlan.bootstrap
     var sources: [SourceProfile] = []
     var logs: [CrawlLogEntry] = []
@@ -173,7 +232,7 @@ final class HarvestModel {
     @ObservationIgnored var linkedPublisherOverride: LinkedPublisher?
     private(set) var linkedShares: [UUID: LinkedShare] = [:]
     @ObservationIgnored private var linkedSharesLoaded = false
-    @ObservationIgnored private var isPublishingLinked = false
+    private(set) var isPublishingLinked = false
 
     struct LinkedShare: Codable, Equatable {
         let catalogueID: String
@@ -428,8 +487,9 @@ final class HarvestModel {
                 }
                 // The linked queue does not use those older approval records.
                 // Damage to one store must not strand new public-source imports.
-                queueExistingImportsForCatalogue()
-                publishLinkedShares()
+                Task(priority: .utility) { [weak self] in
+                    await self?.queueExistingImportsForCatalogue()
+                }
             } else {
                 startServerInboxConsumer()
             }
@@ -591,6 +651,7 @@ final class HarvestModel {
                 }
             }
             recipes = try await recipeStore.all()
+            if isImporterWorkspace { retireImportedQueueLinks() }
             sources = try await sourceRegistry.all()
             rebuildCuisineRecipeCache()
             duplicateGroups = (try? await recipeStore.duplicateGroups()) ?? []
@@ -603,7 +664,6 @@ final class HarvestModel {
                 recipes.contains { $0.id == id }
             }
             statusMessage = "\(recipes.count) recipes • \(sources.count) sources"
-            updateDockBadge()
             if !removedIDs.isEmpty {
                 log(.warning, "Removed \(removedIDs.count) previously imported recipe\(removedIDs.count == 1 ? "" : "s") without a usable image.")
             }
@@ -748,12 +808,14 @@ final class HarvestModel {
     func appendImportURLs(_ rawURLs: [String]) {
         let existing = Set(parsedImportURLs())
         var seen = Set<String>()
+        let represented = isImporterWorkspace ? representedQueueSources : []
         let available = max(0, settings.queueCap - existing.count)
         let additions = rawURLs
             .compactMap { try? URLSafety.validatedRemoteURL($0) }
             .map { URLSafety.normalized($0).absoluteString }
             .filter {
                 seen.insert($0).inserted && !existing.contains($0)
+                    && !Self.isRepresentedQueueSource($0, sources: represented)
                     && !activeImportPending.contains($0)
                     && !attemptedURLsThisSession.contains($0)
             }
@@ -779,12 +841,14 @@ final class HarvestModel {
     func prependImportURLs(_ rawURLs: [String]) -> Int {
         let existing = Set(parsedImportURLs())
         var seen = Set<String>()
+        let represented = isImporterWorkspace ? representedQueueSources : []
         let available = max(0, settings.queueCap - existing.count)
         let additions = rawURLs
             .compactMap { try? URLSafety.validatedRemoteURL($0) }
             .map { URLSafety.normalized($0).absoluteString }
             .filter {
                 seen.insert($0).inserted && !existing.contains($0)
+                    && !Self.isRepresentedQueueSource($0, sources: represented)
                     && !activeImportPending.contains($0)
                     && !attemptedURLsThisSession.contains($0)
             }
@@ -1005,6 +1069,7 @@ final class HarvestModel {
                 let recoverable = Array(self.activeImportPending) + self.pendingManualImportURLs + self.minedURLs
                 self.pendingManualImportURLs.removeAll()
                 self.minedURLs.removeAll()
+                self.activeImportPending.removeAll()
                 let restored = self.prependImportURLs(recoverable)
                 self.log(.info, "Stopped safely — restored \(restored) unfinished or newly mined link\(restored == 1 ? "" : "s") to the queue.")
                 await self.reload()
@@ -1045,6 +1110,8 @@ final class HarvestModel {
     }
 
     private func record(_ outcome: ImportOutcome) {
+        // Leave cancelled requests owned by the batch so Stop can restore them.
+        if isImporterWorkspace, outcome.error == "Canceled" { return }
         let existingFailure = isImporterWorkspace && lastFailures.contains(where: { $0.url == outcome.url })
         defer {
             if isImporterWorkspace, outcome.detail == nil || existingFailure { persistImporterLinkFailures() }
@@ -1099,9 +1166,12 @@ final class HarvestModel {
                 let draft = detail.recipe
                 if let row = HarvestCloudSync.verifiedLinkedPayload(for: draft), let catalogueID = row["id"] as? String {
                     queueLinkedShare(draft.id, catalogueID: catalogueID)
-                    message = "Sharing: \(draft.title)"
+                    message = "Ready for review: \(draft.title)"
                 } else {
-                    saveImporterReview(draft.id, reason: "Not shared yet. A public recipe needs ingredients, directions and a verified photo.")
+                    let missing = draft.standards.failedRequired.map(\.label)
+                    saveImporterReview(draft.id, reason: missing.isEmpty
+                        ? "Not shared yet. A public recipe needs a public source and a verified photo."
+                        : "Not shared yet. Needs: " + missing.joined(separator: ", ") + ".")
                     message = "Not shared: \(draft.title)"
                 }
             }
@@ -1254,7 +1324,7 @@ final class HarvestModel {
             }
         }
         await reload()
-        if isImporterWorkspace { retryImporterShares(); publishLinkedShares() }
+        if isImporterWorkspace { retryImporterShares() }
 
         if !retryQueue.isEmpty {
             let retries = retryQueue
@@ -1334,9 +1404,192 @@ final class HarvestModel {
         NSApp.requestUserAttention(.informationalRequest)
     }
 
-    private func updateDockBadge() {
-        let count = recipes.filter { $0.reviewState == .needsReview }.count
-        NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
+    private var alreadySavedImporterSources: Set<String> {
+        Set((kitchen?.recipes ?? []).compactMap { MacLocalCatalogueProjection.sourceIdentity($0.sourceURL) })
+            .union(MacPublicRecipeSync.shared.catalogueSourceIdentities)
+    }
+
+    /// Completed imports can have old pending link receipts. Don't rewrite those receipts:
+    /// the recipe can be saved locally without ever having been publicly published.
+    var unresolvedImporterRecipes: [RecipeDraft] {
+        let known = alreadySavedImporterSources
+        return recipes.filter { recipe in
+            if recipe.reviewState == .rejected { return false }
+            if Self.matchesSavedImporterSource(recipe, known: known) { return false }
+            if importerShares[recipe.id]?.sharedAt != nil { return false }
+            if let linked = linkedShares[recipe.id] { return linked.sharedAt == nil }
+            return importerShares[recipe.id].map { $0.sharedAt == nil } ?? false
+        }
+    }
+
+    nonisolated static func matchesSavedImporterSource(_ recipe: RecipeDraft, known: Set<String>) -> Bool {
+        [recipe.source.canonicalURL, recipe.source.url].contains {
+            MacLocalCatalogueProjection.sourceIdentity($0).map(known.contains) ?? false
+        }
+    }
+
+    /// Discovery only. The resulting URLs go into the private review pipeline;
+    /// neither finding nor queuing implies permission to publish.
+    func queueFreshCategory(_ category: RecipeBrowseCategory?, limit requested: Int, mode: RecipeQueueScanMode, importForReview: Bool = false) {
+        guard isImporterWorkspace, !isAutopilotRunning else { return }
+        let capacity = max(0, settings.queueCap - queuedURLs.count)
+        let goal = RecipeQueueScanMode.goal(requested: requested, capacity: capacity)
+        guard goal > 0 else { statusMessage = "The queue is full. Review some recipes to make room."; return }
+        let categoryName = category?.name ?? "new"
+        let available = sources.filter { $0.enabled && $0.discoveryMode.supportsDiscovery }
+        var preferred = Set<String>()
+        if let category {
+            preferred = Set(available.filter { source in
+                ImporterBrowseEvidence.siteCuisines(tags: source.tags).contains(category) ||
+                    browseCategories(for: [source.id]).contains { categoryPage in
+                        RecipeBrowseTaxonomy.matches(
+                            DiscoveredLink(url: categoryPage.url, title: categoryPage.name, imageURL: nil),
+                            selectedIDs: [category.id]
+                        )
+                    }
+            }.map(\.id))
+        }
+        let ordered = available.sorted {
+            if preferred.contains($0.id) != preferred.contains($1.id) { return preferred.contains($0.id) }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        guard !ordered.isEmpty else { statusMessage = "No enabled recipe websites to scan."; return }
+        isDiscovering = true
+        discoveryFailure = nil
+        errorMessage = nil
+        statusMessage = mode.usesHistory
+            ? "Looking through previous scans for up to \(goal) \(categoryName) recipes…"
+            : "Starting a new scan for up to \(goal) \(categoryName) recipes…"
+        let settings = settings
+        let coordinator = coordinator
+        let historyFolder = paths.discoveryReports
+        discoveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.isDiscovering = false }
+            var known = self.alreadySavedImporterSources
+            known.formUnion(self.recipes.flatMap {
+                [$0.source.canonicalURL, $0.source.url].compactMap(MacLocalCatalogueProjection.sourceIdentity)
+            })
+            known.formUnion((self.queuedURLs + self.lastFailures.map(\.url) +
+                Array(self.attemptedURLsThisSession)).compactMap(MacLocalCatalogueProjection.sourceIdentity))
+            var found: [String] = []
+
+            @MainActor func collect(_ report: DiscoveryReport, source: SourceProfile) {
+                let siteCategories = self.browseCategories(for: [source.id])
+                let siteCuisineMatch = category.map { ImporterBrowseEvidence.siteCuisines(tags: source.tags).contains($0) } ?? false
+                var collectionMatches = Set<String>()
+                if let category {
+                    for collection in siteCategories where RecipeBrowseTaxonomy.matches(
+                        DiscoveredLink(url: collection.url, title: collection.name, imageURL: nil),
+                        selectedIDs: [category.id]
+                    ) {
+                        collectionMatches.formUnion((self.cachedMinedLinks(for: collection.url) ?? []).map(ImporterBrowseEvidence.key))
+                    }
+                }
+                let links = ImporterBrowseEvidence.recipes(
+                    confirmed: report.confirmed, collectionKeys: ImporterBrowseEvidence.collectionKeys(siteCategories)
+                )
+                for link in links {
+                    guard found.count < goal else { break }
+                    if let category, !siteCuisineMatch,
+                       !collectionMatches.contains(ImporterBrowseEvidence.key(link.url)),
+                       !RecipeBrowseTaxonomy.matches(link, selectedIDs: [category.id]) { continue }
+                    guard let key = MacLocalCatalogueProjection.sourceIdentity(link.url),
+                          known.insert(key).inserted else { continue }
+                    found.append(link.url)
+                }
+            }
+
+            // Previous Scans does no website requests. The latest per-site snapshots
+            // come first; retained older scans can still supply unused links.
+            if mode.usesHistory {
+                for source in ordered where !Task.isCancelled && found.count < goal {
+                    if let report = self.cachedReport(for: source.id) { collect(report, source: source) }
+                    await Task.yield()
+                }
+                if !Task.isCancelled, found.count < goal {
+                    let sourcesByID = Dictionary(ordered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    let ids = Set(sourcesByID.keys)
+                    let history = Task.detached(priority: .utility) {
+                        RecipeQueueScanMode.savedReports(in: historyFolder, sourceIDs: ids)
+                    }
+                    let reports = await withTaskCancellationHandler { await history.value } onCancel: { history.cancel() }
+                    for report in reports where !Task.isCancelled && found.count < goal {
+                        if let source = sourcesByID[report.sourceID] { collect(report, source: source) }
+                        await Task.yield()
+                    }
+                }
+            }
+            // Scan Now starts new discovery; never silently fill the batch from
+            // past report files if a site is slow or doesn't produce new matches.
+            var sitesChecked = 0
+            if mode.scansLive {
+                for source in ordered where !Task.isCancelled && found.count < goal {
+                    sitesChecked += 1
+                    self.statusMessage = "Scanning \(source.name) · \(found.count) of \(goal) new recipes found"
+                    do {
+                        let outcome = try await coordinator.discoverRecipeURLs(
+                            source: source, settings: settings, manual: true,
+                            progress: { _ in }
+                        )
+                        guard !Task.isCancelled else { break }
+                        self.recordCategories(outcome.categories, for: source)
+                        await self.persistReport(outcome.report)
+                        collect(outcome.report, source: source)
+                    } catch is CancellationError { break }
+                    catch { self.log(.warning, "Category scan skipped \(source.name): \(error.localizedDescription)") }
+                }
+            }
+            let before = Set(self.queuedURLs)
+            if !found.isEmpty {
+                let nowSaved = self.alreadySavedImporterSources
+                let nowQueued = Set(self.queuedURLs.compactMap(MacLocalCatalogueProjection.sourceIdentity))
+                self.appendImportURLs(found.filter {
+                    guard let key = MacLocalCatalogueProjection.sourceIdentity($0) else { return false }
+                    return !nowSaved.contains(key) && !nowQueued.contains(key)
+                })
+            }
+            let fresh = self.queuedURLs.filter { !before.contains($0) }
+            let added = fresh.count
+            if importForReview, mode.usesHistory, !Task.isCancelled, !fresh.isEmpty {
+                // The 500-item action only owns URLs found by this invocation.
+                // Already waiting entries are left alone, even for the same hosts.
+                self.isDiscovering = false
+                if self.startPrivateHistoricalImport(fresh) { return }
+            }
+            let prefix = Task.isCancelled ? "Stopped. " : ""
+            if added > 0 {
+                let from = mode.usesHistory ? "from previous scans" : "from the new scan"
+                self.statusMessage = "\(prefix)Queued \(added) of \(requested) recipes \(from) for review."
+            } else if mode.usesHistory {
+                self.statusMessage = prefix + "No unused \(categoryName) recipes in previous scans. Choose Scan Now to look for more."
+            } else {
+                self.statusMessage = prefix + "No new \(categoryName) recipe links found after checking \(sitesChecked) sites."
+            }
+        }
+    }
+
+    private func startPrivateHistoricalImport(_ fresh: [String]) -> Bool {
+        guard isImporterWorkspace, !isAutopilotRunning,
+              !fresh.isEmpty, fresh.count <= (RecipeQueueScanMode.sizes.last ?? 500) else { return false }
+        do {
+            try loadImporterShares()
+            try saveImporterShares(importerShares)
+        } catch {
+            errorMessage = "Couldn’t open private review. The new links are still queued."
+            return false
+        }
+        let owned = Set(fresh)
+        // No rights reference or automatic publication for this review-only batch.
+        importerBatchApproval = nil
+        importText = parsedImportURLs().filter { !owned.contains($0) }.joined(separator: "\n")
+        persistImportQueue()
+        beginImport(RecipeQueueScanMode.roundRobinForImport(fresh))
+        return true
+    }
+
+    func importerQueueCount(inboxFileCount: Int) -> Int {
+        queuedURLCount + unresolvedImporterRecipes.count + inboxFileCount
     }
 
     func cancelImport() {
@@ -1382,7 +1635,44 @@ final class HarvestModel {
     /// Parsed queue information powers the preview, domain summary, validation badges,
     /// and the import pipeline from one canonical normalization pass.
     var queueSnapshot: ImportQueueSnapshot {
-        Self.makeQueueSnapshot(from: importText)
+        let snapshot = Self.makeQueueSnapshot(from: importText)
+        guard isImporterWorkspace, !snapshot.entries.isEmpty else { return snapshot }
+        let represented = representedQueueSources
+        return ImportQueueSnapshot(
+            entries: snapshot.entries.filter { !Self.isRepresentedQueueSource($0.url, sources: represented) },
+            duplicateCount: snapshot.duplicateCount,
+            invalidCount: snapshot.invalidCount
+        )
+    }
+
+    private var representedQueueSources: Set<String> {
+        importedQueueSources.union(alreadySavedImporterSources)
+    }
+
+    nonisolated static func isRepresentedQueueSource(_ url: String, sources: Set<String>) -> Bool {
+        MacLocalCatalogueProjection.sourceIdentity(url).map(sources.contains) ?? false
+    }
+
+    /// Retire only links with a durable saved or imported recipe. Keep different
+    /// variants, order, and even invalid text the user hasn't corrected yet.
+    nonisolated static func retiringRepresentedQueueLinks(_ text: String, sources: Set<String>) -> String {
+        guard !sources.isEmpty else { return text }
+        return text.components(separatedBy: "\n").compactMap { line in
+            let parts = line.components(separatedBy: ",")
+            let kept = parts.filter { part in
+                let url = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !isRepresentedQueueSource(url, sources: sources)
+            }
+            return kept.isEmpty ? nil : kept.joined(separator: ",")
+        }.joined(separator: "\n")
+    }
+
+    private func retireImportedQueueLinks() {
+        guard !importText.isEmpty else { return }
+        let retired = Self.retiringRepresentedQueueLinks(importText, sources: representedQueueSources)
+        guard retired != importText else { return }
+        importText = retired
+        persistImportQueue()
     }
 
     var queuedURLs: [String] {
@@ -1585,8 +1875,10 @@ final class HarvestModel {
     func queue(_ links: [DiscoveredLink]) {
         let existing = Set(parsedImportURLs())
         let failed = Set(lastFailures.map(\.url))
+        let represented = isImporterWorkspace ? representedQueueSources : []
         let additions = links.map(\.url).filter {
             !existing.contains($0) && !failed.contains($0)
+                && !Self.isRepresentedQueueSource($0, sources: represented)
                 && !activeImportPending.contains($0)
                 && !attemptedURLsThisSession.contains($0)
         }
@@ -1993,6 +2285,75 @@ final class HarvestModel {
         } else {
             statusMessage = "Mining \(category.name) and importing what it holds…"
             importDirect([category.url])
+        }
+    }
+
+    /// Add public category pages to the selected site without fetching or importing them.
+    func addImporterCategories(from input: String, for source: SourceProfile) -> String {
+        guard isImporterWorkspace, !isAutopilotRunning, !isDiscovering, !isImporting, !isBulkVerifying,
+              let site = MacLocalCatalogueProjection.sourceIdentity(source.baseURL),
+              let host = URL(string: site)?.host else { return "Choose an available recipe site first." }
+        let lines = input.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard lines.count <= 25 else { return "Add up to 25 category URLs at a time." }
+        var known = Set((sourceCategories[source.id]?.categories ?? []).compactMap {
+            MacLocalCatalogueProjection.sourceIdentity($0.url)
+        })
+        var additions: [MinedCategory] = []
+        for line in lines {
+            guard let key = MacLocalCatalogueProjection.sourceIdentity(line),
+                  let url = URL(string: key), url.host == host,
+                  !url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty,
+                  known.insert(key).inserted else { continue }
+            let slug = url.deletingPathExtension().lastPathComponent
+                .replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
+            additions.append(MinedCategory(url: line, name: slug, group: nil, recipeURLs: []))
+        }
+        if !additions.isEmpty { recordCategories(additions, for: source) }
+        let skipped = lines.count - additions.count
+        return "Added \(additions.count) categories. \(skipped) were duplicates or not valid pages on this site."
+    }
+
+    /// Follow the same bounded, policy-aware category scan as Verify, but never import
+    /// a listing page or publish any candidate. Completed scans are queued for review.
+    func scanImporterCategories(_ categories: [SourceCategory]) {
+        guard isImporterWorkspace, !isDiscovering, !isAutopilotRunning, !isImporting, !isBulkVerifying,
+              !categories.isEmpty, categories.count <= 25 else { return }
+        isDiscovering = true
+        discoveryFailure = nil
+        let settings = settings
+        let coordinator = coordinator
+        discoveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.isDiscovering = false }
+            var links: [String] = []
+            var scanned = 0
+            var unavailable = 0
+            self.discoveryProgress = .idle
+            for category in categories {
+                guard !Task.isCancelled else { break }
+                self.discoveryProgress = DiscoveryProgress(phase: "Scanning \(category.name)", currentURL: category.url, pagesFetched: scanned, queued: links.count, confirmed: 0, rejected: unavailable)
+                self.statusMessage = "Scanning \(category.name) · \(scanned + 1) of \(categories.count)"
+                do {
+                    let check = try await coordinator.verifyOrMine(urlString: category.url, settings: settings)
+                    try Task.checkCancellation()
+                    scanned += 1
+                    if case .listing(let found) = check, !found.isEmpty {
+                        self.persistMinedLinks(found, for: category.url)
+                        links.append(contentsOf: found)
+                    } else { unavailable += 1 }
+                } catch is CancellationError { break }
+                catch {
+                    scanned += 1
+                    unavailable += 1
+                    self.log(.warning, "Category scan failed: \(error.localizedDescription)", url: category.url)
+                }
+            }
+            let before = self.queuedURLCount
+            if !links.isEmpty { self.appendImportURLs(links) }
+            let added = max(0, self.queuedURLCount - before)
+            let prefix = Task.isCancelled ? "Stopped. " : ""
+            self.statusMessage = prefix + "Scanned \(scanned) categories; queued \(added) new recipe links for review. \(unavailable) returned no links."
         }
     }
 
@@ -3353,16 +3714,47 @@ final class HarvestModel {
         saveLinkedShares()
     }
 
-    /// Recipes imported before automatic sharing go to the catalogue too.
-    private func queueExistingImportsForCatalogue() {
+    /// Historical validation is independent of first paint. Preserve existing
+    /// receipts; replica rows are a local display mirror, never new publications.
+    private func queueExistingImportsForCatalogue() async {
         loadLinkedShares()
-        var added = 0
-        for draft in recipes where linkedShares[draft.id] == nil {
-            guard let row = HarvestCloudSync.verifiedLinkedPayload(for: draft), let catalogueID = row["id"] as? String else { continue }
-            linkedShares[draft.id] = LinkedShare(catalogueID: catalogueID, sharedAt: nil)
-            added += 1
+        let manifest = privateCatalogueReplicaIDs
+        let savedSources = alreadySavedImporterSources
+        let drafts = recipes.filter {
+            linkedShares[$0.id] == nil && importerShares[$0.id]?.sharedAt == nil
+                && $0.reviewState != .rejected
+                && !Self.matchesSavedImporterSource($0, known: savedSources)
+                && !HarvestReplicaPublicationPolicy.blocks($0, ids: manifest)
         }
-        if added > 0 { saveLinkedShares() }
+        for start in stride(from: 0, to: drafts.count, by: 40) {
+            guard !Task.isCancelled else { return }
+            let candidates = Array(drafts[start..<min(start + 40, drafts.count)])
+            let pending = await Task.detached(priority: .utility) {
+                candidates.filter { HarvestCloudSync.verifiesLinkedPhoto($0) }.map(\.id)
+            }.value
+            guard !Task.isCancelled else { return }
+            let current = Dictionary(recipes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let checked = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let ids = privateCatalogueReplicaIDs
+            let latestSavedSources = alreadySavedImporterSources
+            var changed = false
+            for id in pending {
+                guard linkedShares[id] == nil, importerShares[id]?.sharedAt == nil,
+                      let draft = current[id], let prior = checked[id], draft.reviewState != .rejected,
+                      !Self.matchesSavedImporterSource(draft, known: latestSavedSources),
+                      draft.updatedAt == prior.updatedAt, draft.contentFingerprint == prior.contentFingerprint,
+                      draft.image?.localPath == prior.image?.localPath, draft.source.url == prior.source.url,
+                      !HarvestReplicaPublicationPolicy.blocks(draft, ids: ids), draft.standards.requiredPassed,
+                      let row = HarvestCloudSync.linkedPayload(for: draft), let key = row["id"] as? String else { continue }
+                linkedShares[id] = LinkedShare(catalogueID: key, sharedAt: nil)
+                changed = true
+            }
+            if changed { saveLinkedShares() }
+        }
+    }
+
+    private var privateCatalogueReplicaIDs: Set<UUID> {
+        HarvestReplicaPublicationPolicy.ids(at: paths.root.appendingPathComponent("PrivateCatalogueReplicaIDs.json"))
     }
 
     func hasDeliveredMobileLink(_ url: URL) -> Bool {
@@ -3373,43 +3765,69 @@ final class HarvestModel {
 
     var pendingLinkedShareCount: Int { linkedShares.values.filter { $0.sharedAt == nil }.count }
 
-    func publishLinkedShares() {
+    func saveQueueReview(_ recipe: RecipeDraft) async throws -> RecipeDraft {
+        guard !isPublishingLinked, !isImporting, !isBulkVerifying,
+              linkedShares[recipe.id]?.sharedAt == nil,
+              !HarvestReplicaPublicationPolicy.blocks(recipe, ids: privateCatalogueReplicaIDs) else {
+            throw CompanionError.persistence("This recipe is not available for editing right now.")
+        }
+        let saved = try await recipeStore.saveQueueReview(recipe, expectedUpdatedAt: recipe.updatedAt)
+        if let row = HarvestCloudSync.linkedPayload(for: saved), let key = row["id"] as? String {
+            queueLinkedShare(saved.id, catalogueID: key)
+        }
+        await reload()
+        return saved
+    }
+
+    /// Eligibility is checked again immediately before sending. Never remove drafts
+    /// from the queue just because they failed a check or the network was unavailable.
+    func publishLinkedShares(only selection: Set<UUID>) {
         loadLinkedShares()
-        guard isImporterWorkspace || linkedPublisherOverride != nil, !isPublishingLinked else { return }
-        let pendingCount = pendingLinkedShareCount
-        guard pendingCount > 0 else { return }
+        guard isImporterWorkspace || linkedPublisherOverride != nil, !isPublishingLinked,
+              !selection.isEmpty else { return }
         guard let publisher = linkedPublisherOverride ?? HarvestCloudSync.configuredLinkedPublisher() else {
-            cloudSyncStatus = "\(pendingCount) recipe\(pendingCount == 1 ? "" : "s") waiting for the shared catalogue. Catalogue delivery is not configured on this Mac."
+            cloudSyncStatus = "Catalogue delivery is not configured on this Mac. Nothing was sent."
             return
         }
         isPublishingLinked = true
         Task {
             defer { isPublishingLinked = false }
-            var added = 0, delivered = 0
-            while !Task.isCancelled {
-                // Re-read the outbox after each response. An import can finish while the
-                // single publisher is awaiting the Worker, so a snapshot can miss arrivals.
-                let chunk = linkedShares.filter { $0.value.sharedAt == nil }
-                    .sorted { $0.key.uuidString < $1.key.uuidString }.prefix(50)
-                guard !chunk.isEmpty else { break }
+            var added = 0, delivered = 0, skipped = 0
+            let keys = selection.sorted { $0.uuidString < $1.uuidString }
+            var publishedCatalogueIDs = Set<String>()
+            for start in stride(from: 0, to: keys.count, by: 50) {
+                guard !Task.isCancelled else { return }
+                let drafts = Dictionary(recipes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                let replicaIDs = privateCatalogueReplicaIDs
+                let candidates = keys[start..<min(start + 50, keys.count)].compactMap { id -> RecipeDraft? in
+                    guard let draft = drafts[id], let share = linkedShares[id],
+                          share.sharedAt == nil, draft.reviewState != .rejected,
+                          !HarvestReplicaPublicationPolicy.blocks(draft, ids: replicaIDs) else { return nil }
+                    return draft
+                }
+                let checked = await Task.detached(priority: .utility) {
+                    candidates.filter(HarvestCloudSync.verifiesLinkedPhoto)
+                }.value
+                guard !Task.isCancelled else { return }
+                let current = Dictionary(recipes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                 var rows: [[String: Any]] = []
                 var ids: [(UUID, String)] = []
-                var seen = Set<String>()
-                for (id, share) in chunk {
-                    guard let draft = recipes.first(where: { $0.id == id }),
-                          let row = HarvestCloudSync.verifiedLinkedPayload(for: draft),
-                          row["id"] as? String == share.catalogueID else {
-                        linkedShares[id] = nil   // removed or no longer a complete recipe
-                        continue
-                    }
-                    ids.append((id, share.catalogueID))
-                    // Two imports of one page share one catalogue id; send it once.
-                    if seen.insert(share.catalogueID).inserted { rows.append(row) }
+                for entry in checked {
+                    guard let draft = current[entry.id], draft.updatedAt == entry.updatedAt,
+                          draft.image?.localPath == entry.image?.localPath,
+                          draft.reviewState != .rejected, draft.standards.requiredPassed,
+                          let share = linkedShares[draft.id], share.sharedAt == nil,
+                          let row = HarvestCloudSync.linkedPayload(for: draft),
+                          row["id"] as? String == share.catalogueID else { continue }
+                    ids.append((draft.id, share.catalogueID))
+                    if publishedCatalogueIDs.insert(share.catalogueID).inserted { rows.append(row) }
                 }
-                guard !rows.isEmpty else { continue }
+                skipped += min(50, keys.count - start) - ids.count
                 do {
-                    let body = try JSONSerialization.data(withJSONObject: ["schemaVersion": 2, "recipes": rows], options: [.sortedKeys])
-                    added += try await publisher(body)
+                    if !rows.isEmpty {
+                        let body = try JSONSerialization.data(withJSONObject: ["schemaVersion": 2, "recipes": rows], options: [.sortedKeys])
+                        added += try await publisher(body)
+                    }
                     let now = Date()
                     for (id, catalogueID) in ids where linkedShares[id]?.catalogueID == catalogueID {
                         linkedShares[id]?.sharedAt = now
@@ -3417,18 +3835,49 @@ final class HarvestModel {
                     }
                     saveLinkedShares()
                 } catch {
-                    saveLinkedShares()
-                    cloudSyncStatus = "\(delivered) shared; \(pendingLinkedShareCount) waiting. The catalogue could not be reached: \(error.localizedDescription)"
+                    cloudSyncStatus = "\(delivered) sent. Unsent recipes remain in the queue."
                     return
                 }
             }
-            saveLinkedShares()
-            if delivered > 0 {
-                cloudSyncStatus = added == delivered
-                    ? "\(added) recipe\(added == 1 ? "" : "s") added to the shared catalogue."
-                    : "\(delivered) shared: \(added) new, \(delivered - added) already in the catalogue."
+            cloudSyncStatus = "\(delivered) sent · \(added) new · \(skipped) kept for review."
+        }
+    }
+
+    /// Only send the specific, still-current recipes reviewed for this action.
+    /// Do not enqueue failed new operations for unattended publication.
+    func publishReviewedQueue(_ selected: [RecipeDraft], rightsReference: String, rightsConfirmed: Bool) async -> String {
+        guard rightsConfirmed, let rights = HarvestCloudSync.catalogueRightsReference(rightsReference),
+              !selected.isEmpty, !isCloudSyncing, !isPublishingLinked else {
+            return "Nothing published. Select recipes that are ready to share."
+        }
+        guard let publish = importerPublisher ?? HarvestCloudSync.configuredImporterPublisher() else {
+            return "Shared Catalogue publishing isn’t configured on this Mac. The queue is unchanged."
+        }
+        isCloudSyncing = true
+        defer { isCloudSyncing = false }
+        do { try loadImporterShares() }
+        catch { return "Stocked couldn’t open the review queue. Nothing was published." }
+        var published = 0
+        for candidate in selected {
+            if Task.isCancelled { break }
+            guard let current = recipes.first(where: { $0.id == candidate.id }),
+                  current.updatedAt == candidate.updatedAt,
+                  current.image?.localPath == candidate.image?.localPath,
+                  current.image?.originalURL == candidate.image?.originalURL,
+                  current.reviewState != .rejected, current.standards.requiredPassed,
+                  importerShares[current.id]?.sharedAt == nil,
+                  let snapshot = try? importerApprovalSnapshot(current, rightsReference: rights) else { continue }
+            do {
+                try await publish(current, rights, snapshot.photo)
+                var records = importerShares
+                records[current.id] = ImporterShare(approval: snapshot.approval, rightsReference: rights, sharedAt: Date())
+                try saveImporterShares(records)
+                published += 1
+            } catch {
+                return "\(published) confirmed in Shared Catalogue. Stocked stopped after a delivery or save error; remaining recipes are still in review."
             }
         }
+        return "\(published) published to Shared Catalogue · \(selected.count - published) not sent"
     }
 
     func approveImporterShare(_ draft: RecipeDraft, rightsReference: String, rightsConfirmed: Bool) {
@@ -3445,7 +3894,7 @@ final class HarvestModel {
     func cancelImporterShare(_ id: UUID) {
         guard !isCloudSyncing, let approval = importerShares[id],
               approval.sharedAt == nil, approval.reviewReason == nil else { return }
-        saveImporterReview(id, reason: "Sharing was canceled. Confirm permission again to continue.")
+        saveImporterReview(id, reason: "Sharing was canceled. Review it again to continue.")
     }
 
     func retryImporterShares() {
@@ -3466,7 +3915,7 @@ final class HarvestModel {
                 guard let draft = recipes.first(where: { $0.id == id }),
                       let snapshot = try? importerApprovalSnapshot(draft, rightsReference: approval.rightsReference),
                       snapshot.approval == approval.approval else {
-                    saveImporterReview(id, reason: "The recipe or its image changed. Confirm permission again.")
+                    saveImporterReview(id, reason: "The recipe or its image changed. Review it again.")
                     continue
                 }
                 do {

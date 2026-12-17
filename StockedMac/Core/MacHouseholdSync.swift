@@ -20,6 +20,7 @@
 //   POST /household/presence    ["code"]                                  → ["members"]
 
 import Foundation
+import LocalAuthentication
 import AppKit
 import Observation
 import CryptoKit
@@ -236,22 +237,32 @@ final class MacHouseholdSync {
     /// Worker may merge hundreds of recipes and return the complete household on the
     /// final batch.
     private func post(_ path: String, _ body: [String: Any]) async -> [String: Any]? {
-        guard let url = URL(string: MacBuildConfig.receiptWorkerURL + path) else { return nil }
+        guard let url = MacHouseholdTransport.url(for: path) else { return nil }
         guard JSONSerialization.isValidJSONObject(body) else {
             status = .failed("Couldn't build that request.")
             return nil
         }
 
         let requestEpoch = membershipEpoch
+        let requestMember = memberID
+        let credentialMode = MacHouseholdCredential.Mode(forPOSTPath: path)
+        let credentialLookup = Task.detached(priority: credentialMode == .explicitEnrollment ? .userInitiated : .utility) {
+            MacHouseholdCredential.load(mode: credentialMode)
+        }
+        let resolved = await withTaskCancellationHandler {
+            await credentialLookup.value
+        } onCancel: {
+            credentialLookup.cancel()
+        }
+        guard requestEpoch == membershipEpoch, requestMember == memberID, !Task.isCancelled else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        MacBuildConfig.authorizeWorkerRequest(&request)
-        guard let credential = MacHouseholdCredential.loadOrCreate() else {
+        guard let credential = resolved else {
             status = .failed("Your secure household key is unavailable. Unlock your Mac and try again.")
             return nil
         }
-        request.setValue(memberID, forHTTPHeaderField: "X-Household-Member")
+        request.setValue(requestMember, forHTTPHeaderField: "X-Household-Member")
         request.setValue(credential, forHTTPHeaderField: "X-Household-Credential")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let isHouseholdPush = path == "/household/push"
@@ -261,7 +272,7 @@ final class MacHouseholdSync {
         for attempt in 0...repairDelays.count {
           guard requestEpoch == membershipEpoch, !Task.isCancelled else { return nil }
           do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await MacHouseholdTransport.session.data(for: request)
             guard requestEpoch == membershipEpoch, !Task.isCancelled else { return nil }
             guard let http = response as? HTTPURLResponse else { return nil }
 
@@ -400,6 +411,160 @@ final class MacHouseholdSync {
         return true
     }
 
+    func ownerQuickCode(regenerate: Bool) async throws -> String? {
+        guard isJoined else { return nil }
+        let epoch=membershipEpoch, id=code, device=memberID
+        let key=await Task.detached { MacHouseholdCredential.load(mode:.noninteractiveExisting) }.value
+        guard epoch == membershipEpoch, !Task.isCancelled, let key else { throw QuickHouseholdTransport.Failure.verification }
+        let reply=try await QuickHouseholdTransport.send(["kind":regenerate ? "rotate" : "get","household":id],deviceID:device,credential:key)
+        guard epoch == membershipEpoch, !Task.isCancelled else { return nil }
+        return reply.inviteCode
+    }
+
+    func joinQuick(code entry: String, as name: String, apple: QuickHouseholdAppleFlow, into store: MacKitchenStore) async -> Bool {
+        guard !isJoined, entry.count == 4 else { return false }
+        let epoch = beginMembershipChange(), device = memberID
+        status = .syncing
+        do {
+            guard let key = await Task.detached(priority: .userInitiated, operation: {
+                MacHouseholdCredential.load(mode: .explicitEnrollment)
+            }).value else { throw QuickHouseholdTransport.Failure.verification }
+            let proof = try await QuickHouseholdTransport.send(["kind":"challenge","platform":"mac"],deviceID:device,credential:key)
+            guard epoch == membershipEpoch, !isJoined, let nonce=proof.nonce, let challenge=proof.challengeID else { throw QuickHouseholdTransport.Failure.invalid }
+            let signed=try await apple.verify(nonce:nonce)
+            guard epoch == membershipEpoch, !isJoined, !Task.isCancelled, let bytes=signed.identityToken,
+                  let jwt=String(data:bytes,encoding:.utf8) else { throw QuickHouseholdTransport.Failure.verification }
+            let reply=try await QuickHouseholdTransport.send(["kind":"join","platform":"mac","inviteCode":entry,
+                "challengeID":challenge.uuidString.lowercased(),"identityToken":jwt,"displayName":String(name.prefix(64))],deviceID:device,credential:key)
+            guard let id=reply.householdID, (6...16).contains(id.count), MacHouseholdInvite.parse(id).code == id,
+                  !Task.isCancelled, epoch == membershipEpoch, !isJoined,
+                  let res=await post("/household/pull",["code":id,"since":0]),
+                  epoch == membershipEpoch, !isJoined, !Task.isCancelled,
+                  let snapshot=res["household"] as? [String:Any],snapshot["code"] as? String == id,
+                  let rows=snapshot["members"] as? [[String:Any]],
+                  rows.contains(where:{$0["memberId"] as? String == device && $0["role"] as? String == "member"})
+            else { throw QuickHouseholdTransport.Failure.invalid }
+            code=id
+            memberName=name.isEmpty ? memberName : name
+            store.writerID=device
+            lastPulledAt=0
+            persistIdentity()
+            await apply(snapshot,into:store)
+            guard epoch == membershipEpoch, !Task.isCancelled else { return false }
+            status = .synced(Date())
+            startAutoSync(store:store)
+            return true
+        } catch {
+            if epoch == membershipEpoch { status = .failed(error.localizedDescription) }
+            return false
+        }
+    }
+
+    @ObservationIgnored private var householdMigrationActive = false
+
+    /// Connect to the destination while keeping membership and history in the old kitchen.
+    /// Only missing records are copied; old deletion markers never leave the source.
+    func migrateHousehold(entry: String, apple: QuickHouseholdAppleFlow, store: MacKitchenStore, onSignIn: (Bool) -> Void = { _ in }) async throws -> Int {
+        guard isJoined, !status.isBusy, !householdMigrationActive, entry.count == 4 else {
+            throw MacServiceError.invalidRequest("Wait for current sync to finish, then enter your iPhone’s four-character code.")
+        }
+        let original = code, epoch = membershipEpoch, device = memberID
+        householdMigrationActive = true
+        status = .syncing
+        defer {
+            householdMigrationActive = false
+            if case .syncing = status { status = .idle }
+        }
+        func sameSource() -> Bool { !Task.isCancelled && epoch == membershipEpoch && code == original }
+        func snapshot(_ id: String) async throws -> [String:Any] {
+            guard let result = await post("/household/pull",["code":id,"since":0,"sinceRevision":0]),
+                  let document = result["household"] as? [String:Any],
+                  document["code"] as? String == id, sameSource() else {
+                throw MacServiceError.malformedResponse("Couldn’t verify a full household snapshot. No local membership was changed.")
+            }
+            return document
+        }
+        let source = try await snapshot(original)
+        guard let key = await Task.detached(priority:.userInitiated, operation:{
+            MacHouseholdCredential.load(mode:.noninteractiveExisting)
+        }).value, sameSource() else { throw QuickHouseholdTransport.Failure.verification }
+        let recovery = try MacHouseholdMigrationPlan.recoveryFolder()
+        try MacHouseholdMigrationPlan.save(source,in:recovery,name:"source-household.json")
+        try MacHouseholdMigrationPlan.save(store.exportData(),in:recovery,name:"iMac-local-stocked.json")
+        let challenge = try await QuickHouseholdTransport.send(["kind":"challenge","platform":"mac"],deviceID:device,credential:key)
+        guard let nonce=challenge.nonce, let ticket=challenge.challengeID, sameSource() else { throw QuickHouseholdTransport.Failure.invalid }
+        let signed: ASAuthorizationAppleIDCredential
+        do {
+            onSignIn(true)
+            defer { onSignIn(false) }
+            signed = try await apple.verify(nonce:nonce)
+        }
+        guard sameSource(), let data=signed.identityToken, let jwt=String(data:data,encoding:.utf8) else {
+            throw QuickHouseholdTransport.Failure.verification
+        }
+        let reply = try await QuickHouseholdTransport.send(["kind":"join","platform":"mac","inviteCode":entry,
+            "challengeID":ticket.uuidString.lowercased(),"identityToken":jwt,"displayName":String(memberName.prefix(64))],
+            deviceID:device,credential:key)
+        guard let destination=reply.householdID, destination != original,
+              (6...16).contains(destination.count), MacHouseholdInvite.parse(destination).code == destination, sameSource() else {
+            throw MacServiceError.invalidRequest("That code did not lead to a different verified household.")
+        }
+        let target = try await snapshot(destination)
+        guard let roster = target["members"] as? [[String:Any]],
+              roster.contains(where: { $0["memberId"] as? String == device }) else {
+            throw QuickHouseholdTransport.Failure.verification
+        }
+        try MacHouseholdMigrationPlan.save(target,in:recovery,name:"destination-before-merge.json")
+        let local: [String:[[String:Any]]] = [
+            "inventory":store.inventory.filter{!pendingInventoryDeletes.contains($0.id.uuidString)}.map(inventoryDict),
+            "grocery":store.grocery.filter{!pendingGroceryDeletes.contains($0.id.uuidString)}.map(groceryDict),
+            "userRecipes":store.recipes.filter{!pendingRecipeDeletes.contains($0.id.uuidString)}.compactMap(Self.userRecipeDict),
+            "plannedMeals":store.plannedMeals.filter{!pendingMealDeletes.contains($0.id.uuidString)}.compactMap(plannedMealDict)
+        ]
+        let plan = try MacHouseholdMigrationPlan.build(source:source,destination:target,local:local)
+        try MacHouseholdMigrationPlan.save(["copy":plan.rows,"preservedVersions":plan.differences],in:recovery,name:"merge-plan.json")
+        for batch in plan.batches {
+            guard sameSource(), let ack = await post("/household/push",[
+                "code":destination,"actorId":device,"responseMode":"ack",batch.key:batch.rows
+            ]), ack["ok"] as? Bool == true else {
+                throw MacServiceError.malformedResponse("The merge stopped. Backups and old membership are intact; retrying won’t duplicate records.")
+            }
+        }
+        let merged=try await snapshot(destination)
+        guard plan.verify(merged, keeping:target) else {
+            throw MacServiceError.malformedResponse("Some records weren’t verified. Your original household and both backups are intact. The iMac has not switched.")
+        }
+        try MacHouseholdMigrationPlan.save(merged,in:recovery,name:"destination-after-merge.json")
+        // Old tombstones are scoped to the old kitchen. Keep their backup, never send them to the new one.
+        try MacHouseholdMigrationPlan.save(["inventory":Array(pendingInventoryDeletes),"grocery":Array(pendingGroceryDeletes),
+             "recipes":Array(pendingRecipeDeletes),"meals":Array(pendingMealDeletes)],in:recovery,name:"source-local-deletions.json")
+        guard sameSource() else { throw QuickHouseholdTransport.Failure.invalid }
+        beginMembershipChange()
+        pendingInventoryDeletes.removeAll()
+        pendingGroceryDeletes.removeAll()
+        pendingRecipeDeletes.removeAll()
+        pendingMealDeletes.removeAll()
+        code=destination
+        householdName=""
+        lastPulledAt=0
+        store.writerID=device
+        persistIdentity()
+        // Adopt verified destination rows for active sync categories. Otherwise an older
+        // source copy with a newer clock stamp could get sent on a later normal sync.
+        // Original local-only versions, images and metadata are in the private recovery copy.
+        if syncInventory { store.inventory=[] }
+        if syncGrocery { store.grocery=[] }
+        if syncRecipes { store.recipes=[] }
+        if syncPlan { store.plannedMeals=[] }
+        await apply(merged,into:store)
+        defaults.set(localStateSignature(store),forKey:Key.localStateVersion)
+        persistRecipeVersions(store.recipes)
+        persistIdentity()
+        status = .synced(Date())
+        startAutoSync(store:store)
+        return plan.rows.values.reduce(0){$0+$1.count}
+    }
+
     /// Leave the household. Local data is left alone — leaving is about the shared copy,
     /// and silently wiping the user's kitchen because they unlinked a device would be
     /// unforgivable. Settings offers a separate explicit "remove local data".
@@ -501,11 +666,7 @@ final class MacHouseholdSync {
     /// returns the merged household from a push, so a separate pull is only needed when
     /// there is nothing to send.
     func syncNow(store: MacKitchenStore) async {
-        guard isJoined else { return }
-        guard MacBuildConfig.isWorkerConfigured else {
-            status = .failed("Add your Worker key in Secrets.xcconfig to enable sync.")
-            return
-        }
+        guard isJoined, !householdMigrationActive else { return }
         status = .syncing
         let syncEpoch = membershipEpoch
         let syncCode = code
@@ -594,11 +755,12 @@ final class MacHouseholdSync {
 
     func pullAtLaunch(into store: MacKitchenStore) async {
         let previous = lastPulledAt
+        let epoch = membershipEpoch
         if store.inventory.isEmpty && store.grocery.isEmpty && store.recipes.isEmpty {
             lastPulledAt = 0
         }
         await pull(into: store)
-        if lastPulledAt == 0 { lastPulledAt = previous }
+        if epoch == membershipEpoch, !Task.isCancelled, lastPulledAt == 0 { lastPulledAt = previous }
     }
 
     func resyncEverything(into store: MacKitchenStore) async {
@@ -711,7 +873,7 @@ final class MacHouseholdSync {
     /// so a field added to the model syncs without a change here. Remote-backed images
     /// travel by URL rather than being duplicated as base64; local-only images retain a
     /// bounded copy so they can still cross devices.
-    private func userRecipeDict(_ recipe: UserRecipe) -> [String: Any]? {
+    nonisolated static func userRecipeDict(_ recipe: UserRecipe) -> [String: Any]? {
         var trimmed = recipe
         if trimmed.imageURL?.nilIfBlank != nil {
             trimmed.imageData = nil
@@ -804,7 +966,7 @@ final class MacHouseholdSync {
         var currentBytes = 2
         for recipe in changed {
             autoreleasepool {
-                guard let dict = userRecipeDict(recipe),
+                guard let dict = Self.userRecipeDict(recipe),
                       let encoded = try? JSONSerialization.data(withJSONObject: dict) else { return }
                 let itemBytes = encoded.count + (current.isEmpty ? 0 : 1)
                 if !current.isEmpty && currentBytes + itemBytes > Self.maxPushBodyBytes {
@@ -994,11 +1156,34 @@ final class MacHouseholdSync {
 
 /// A membership ID is public metadata; only this Keychain credential proves ownership.
 nonisolated enum MacHouseholdCredential {
-    static func loadOrCreate() -> String? {
+    enum Mode: Sendable, Equatable {
+        case noninteractiveExisting, explicitEnrollment
+
+        init(forPOSTPath path: String) {
+            self = ["/household/create", "/household/join"].contains(path)
+                ? .explicitEnrollment : .noninteractiveExisting
+        }
+
+        var allowsInteraction: Bool { self == .explicitEnrollment }
+        func mayCreate(after status: OSStatus) -> Bool {
+            self == .explicitEnrollment && status == errSecItemNotFound
+        }
+    }
+
+    static func authenticationContext(for mode: Mode) -> LAContext {
+        let context = LAContext()
+        context.interactionNotAllowed = !mode.allowsInteraction
+        return context
+    }
+
+    static func load(mode: Mode) -> String? {
+        guard !Task.isCancelled else { return nil }
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.sowens.StockedMac.household",
             kSecAttrAccount as String: "membership", kSecAttrSynchronizable as String: false]
+        let context = authenticationContext(for: mode)
         var read = query
+        read[kSecUseAuthenticationContext as String] = context
         read[kSecReturnData as String] = true
         read[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -1008,12 +1193,14 @@ nonisolated enum MacHouseholdCredential {
                   value.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }) else { return nil }
             return value
         }
-        guard status == errSecItemNotFound else { return nil }
+        guard mode.mayCreate(after: status), !Task.isCancelled else { return nil }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
         let value = Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        guard !Task.isCancelled else { return nil }
         var insert = query
+        insert[kSecUseAuthenticationContext as String] = context
         insert[kSecValueData as String] = Data(value.utf8)
         insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let inserted = SecItemAdd(insert as CFDictionary, nil)
@@ -1045,5 +1232,263 @@ nonisolated enum MacHouseholdInvite {
         } else if let hash = trimmed.firstIndex(of: "#") { source = String(trimmed[..<hash]) }
         let code = source.uppercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
         return ((6...16).contains(code.count) ? code : "", invite)
+    }
+}
+
+
+/// Uses the same device-authenticated path as iOS. The app never sends an
+/// embedded Worker key or follows a redirect carrying household credentials.
+nonisolated enum MacHouseholdTransport {
+    private static let actions: Set<String> = [
+        "create", "join", "leave", "setname", "setrole", "regenerate",
+        "invite", "presence", "push", "pull"
+    ]
+    static func url(for path: String) -> URL? {
+        let prefix = "/household/"
+        guard path.hasPrefix(prefix) else { return nil }
+        let action = String(path.dropFirst(prefix.count))
+        guard actions.contains(action) else { return nil }
+        // Keep existing Mac setup semantics. The stricter iOS creation flow needs
+        // a separate durable enrollment intent; this patch does not change enrollment.
+        let apiPrefix = action == "create"
+            ? "/_unified/mobile/stocked/household/" : "/_unified/mobile/stocked/household/v2/"
+        return URL(string: MacBuildConfig.receiptWorkerURL + apiPrefix + action)
+    }
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: MacHouseholdNoRedirect(), delegateQueue: nil)
+    }()
+}
+
+private final class MacHouseholdNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
+                                willPerformHTTPRedirection response: HTTPURLResponse,
+                                newRequest request: URLRequest,
+                                completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+import AuthenticationServices
+import Foundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+nonisolated enum QuickHouseholdTransport {
+    struct Reply: Decodable, Sendable {
+        var inviteCode: String?
+        var householdID: String?
+        var nonce: String?
+        var challengeID: UUID?
+    }
+    enum Failure: LocalizedError {
+        case response(Int), invalid, verification
+        var errorDescription: String? {
+            switch self {
+            case .response(401), .verification: "Apple couldn’t verify your sign-in. Try again."
+            case .response(403): "Only the household owner can manage the code."
+            case .response(404): "That code isn’t active. Ask the owner for the current code."
+            case .response(409): "This device couldn’t safely reconnect to the household."
+            case .response(429): "Too many tries. Wait before trying again."
+            default: "Couldn’t reach household sharing. Try again."
+            }
+        }
+    }
+    static func code(_ input: String) -> String {
+        String(input.uppercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(4))
+    }
+    static func send(_ fields: [String:String], deviceID: String, credential: String) async throws -> Reply {
+        let url = URL(string: "https://api.sowensstudios.com/_unified/mobile/stocked/quick-invite/v1")!
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(deviceID, forHTTPHeaderField: "X-Household-Member")
+        request.setValue(credential, forHTTPHeaderField: "X-Household-Credential")
+        request.httpBody = try JSONEncoder().encode(fields)
+        let (data,response) = try await session.data(for: request)
+        guard let result = response as? HTTPURLResponse else { throw Failure.invalid }
+        guard result.statusCode == 200 else { throw Failure.response(result.statusCode) }
+        return try JSONDecoder().decode(Reply.self, from: data)
+    }
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: QuickHouseholdNoRedirect(), delegateQueue: nil)
+    }()
+}
+
+private final class QuickHouseholdNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
+}
+
+@MainActor final class QuickHouseholdAppleFlow: NSObject, ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
+    private enum FlowError: LocalizedError {
+        case noWindow, timedOut
+
+        var errorDescription: String? {
+            switch self {
+            case .noWindow: return "Bring Stocked to the front, then try again."
+            case .timedOut: return "Sign in with Apple didn’t finish. Try again with the same code."
+            }
+        }
+    }
+
+    private var controller: ASAuthorizationController?
+    private var anchor: ASPresentationAnchor?
+    private var continuation: CheckedContinuation<ASAuthorizationAppleIDCredential, any Error>?
+    private var timeout: Task<Void, Never>?
+
+    func verify(nonce: String) async throws -> ASAuthorizationAppleIDCredential {
+        guard controller == nil else { throw QuickHouseholdTransport.Failure.verification }
+        #if os(macOS)
+        let window = [NSApp.keyWindow, NSApp.mainWindow].compactMap { $0 }.first { $0.isVisible }
+        #else
+        let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }.first(where: { $0.isKeyWindow })
+        #endif
+        guard let window else { throw FlowError.noWindow }
+        let req = ASAuthorizationAppleIDProvider().createRequest()
+        req.nonce = nonce
+        let next = ASAuthorizationController(authorizationRequests: [req])
+        next.delegate = self
+        next.presentationContextProvider = self
+        anchor = window
+        controller = next
+        return try await withCheckedThrowingContinuation { c in
+            continuation = c
+            timeout = Task { @MainActor [weak self, weak next] in
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                guard let self, let next, self.controller === next else { return }
+                self.finish(next, result: .failure(FlowError.timedOut))
+                next.cancel()
+            }
+            next.performRequests()
+        }
+    }
+
+    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        // No requests are started without a visible window. Only a retired
+        // controller can reach the fallback after its request has settled.
+        anchor ?? ASPresentationAnchor()
+    }
+
+    private func finish(_ controller: ASAuthorizationController, result: Result<ASAuthorizationAppleIDCredential, any Error>) {
+        guard self.controller === controller, let next = continuation else { return }
+        continuation = nil
+        timeout?.cancel()
+        timeout = nil
+        self.controller = nil
+        anchor = nil
+        next.resume(with: result)
+    }
+
+    func authorizationController(controller: ASAuthorizationController, didCompleteWithAuthorization authorization: ASAuthorization) {
+        if let credential = authorization.credential as? ASAuthorizationAppleIDCredential {
+            finish(controller, result: .success(credential))
+        } else {
+            finish(controller, result: .failure(QuickHouseholdTransport.Failure.verification))
+        }
+    }
+
+    func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: any Error) {
+        finish(controller, result: .failure(error))
+    }
+}
+
+/// Insert-only household copy. Conflicting versions stay intact in both recovery snapshots.
+nonisolated struct MacHouseholdMigrationPlan {
+    let rows: [String:[[String:Any]]]
+    let differences: Int
+    let batches: [(key:String,rows:[[String:Any]])]
+    static let fields: [String:String] = [
+        "inventory":"invDeleted","grocery":"groDeleted","userRecipes":"userRecipeDeleted",
+        "genRecipes":"genRecipeDeleted","plannedMeals":"mealDeleted","leftovers":"leftoversDeleted",
+        "familyProfiles":"familyProfilesDeleted","events":"eventsDeleted","sharedExpenses":"sharedExpensesDeleted",
+        "storeLayouts":"storeLayoutsDeleted","gardenHarvests":"gardenHarvestsDeleted","containerLabels":"containerLabelsDeleted",
+        "takeoutLog":"takeoutLogDeleted","activeCookSessions":"activeCookSessionsDeleted",
+        "scheduledMeals":"scheduledMealsDeleted","mealPlanRules":"mealPlanRulesDeleted",
+        "mealPlanTemplates":"mealPlanTemplatesDeleted","smartCookbooks":"smartCookbooksDeleted"
+    ]
+    static func identity(_ row:[String:Any],_ key:String) -> String? {
+        guard let id=row[key == "storeLayouts" ? "store" : "id"] as? String, !id.isEmpty else { return nil }
+        return id.lowercased()
+    }
+    static func index(_ rows:[[String:Any]],key:String) -> [String:[String:Any]] {
+        Dictionary(rows.compactMap{ row in identity(row,key).map{($0,row)} },uniquingKeysWith:{a,b in
+            (a["updatedAt"] as? Double ?? 0) >= (b["updatedAt"] as? Double ?? 0) ? a : b
+        })
+    }
+    static func build(source:[String:Any], destination:[String:Any], local:[String:[[String:Any]]]) throws -> Self {
+        var all:[String:[[String:Any]]] = [:], differences=0
+        var batches:[(key:String,rows:[[String:Any]])] = []
+        for key in fields.keys.sorted() {
+            guard let deletion=fields[key] else { continue }
+            let incoming=(source[key] as? [[String:Any]] ?? [])+(local[key] ?? [])
+            let original=index(destination[key] as? [[String:Any]] ?? [],key:key)
+            let deleted=Set((destination[deletion] as? [String] ?? []).map{$0.lowercased()})
+            let sourceDeleted=Set((source[deletion] as? [String] ?? []).map{$0.lowercased()})
+            guard incoming.allSatisfy({identity($0,key) != nil}) else { throw MacServiceError.malformedResponse("Some records cannot be safely identified; review the recovery snapshot.") }
+            let prepared=index(incoming,key:key)
+            var fresh:[[String:Any]]=[]
+            for id in prepared.keys.sorted() {
+                guard let value=prepared[id], !sourceDeleted.contains(id) else { continue }
+                if deleted.contains(id) { differences += 1; continue }
+                if let existing=original[id] {
+                    if !NSDictionary(dictionary:existing).isEqual(to:value) { differences += 1 }
+                    continue
+                }
+                // Import cannot outrank any newer concurrent edit with the same identity.
+                var copy=value
+                copy["updatedAt"]=Int(min(max(value["updatedAt"] as? Double ?? 0,0),Date().timeIntervalSince1970*1000))
+                fresh.append(copy)
+            }
+            guard original.count+fresh.count<=2000 else { throw MacServiceError.invalidRequest("The destination would exceed the safe limit for a collection. No merge was started.") }
+            if !fresh.isEmpty { all[key]=fresh }
+            var part:[[String:Any]]=[]
+            var bytes=0
+            for row in fresh {
+                let size=try JSONSerialization.data(withJSONObject:row).count+4
+                guard size<1_800_000 else { throw MacServiceError.invalidRequest("One record is too large to share. Its original is preserved in the recovery copy.") }
+                if !part.isEmpty, bytes+size>650_000 {
+                    batches.append((key,part)); part=[]; bytes=0
+                }
+                part.append(row); bytes += size
+            }
+            if !part.isEmpty { batches.append((key,part)) }
+        }
+        return Self(rows:all,differences:differences,batches:batches)
+    }
+    func verify(_ current:[String:Any],keeping destination:[String:Any]) -> Bool {
+        for key in Self.fields.keys {
+            let got=Set(Self.index(current[key] as? [[String:Any]] ?? [],key:key).keys)
+            let before=Set(Self.index(destination[key] as? [[String:Any]] ?? [],key:key).keys)
+            let added=Set(Self.index(rows[key] ?? [],key:key).keys)
+            guard before.union(added).isSubset(of:got) else { return false }
+        }
+        return true
+    }
+    static func recoveryFolder() throws -> URL {
+        guard let base=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first else { throw CocoaError(.fileNoSuchFile) }
+        let folder=base.appendingPathComponent("com.sowens.StockedMac/Household Recovery/"+UUID().uuidString,isDirectory:true)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        return folder
+    }
+    static func save(_ object:Any,in folder:URL,name:String) throws {
+        let bytes:Data
+        if let existing=object as? Data { bytes=existing }
+        else { bytes=try JSONSerialization.data(withJSONObject:object,options:[.sortedKeys]) }
+        let target=folder.appendingPathComponent(name)
+        try bytes.write(to:target,options:.atomic)
+        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:target.path)
+        guard try Data(contentsOf:target)==bytes else { throw CocoaError(.fileReadCorruptFile) }
     }
 }
