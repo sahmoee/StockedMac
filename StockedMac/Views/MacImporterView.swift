@@ -4,14 +4,13 @@ import UniformTypeIdentifiers
 /// Local operator workflow over the existing Harvester and Stocked stores.
 struct MacImporterView: View {
     private enum Step: String, CaseIterable, Identifiable {
-        case sites = "Sites", search = "Search", queue = "Queue", imported = "Imported", shared = "Shared Catalogue"
+        case sites = "Sites", search = "Search", queue = "Queue", shared = "Shared Catalogue"
         var id: Self { self }
         var icon: String {
             switch self {
             case .sites: "globe"
             case .search: "magnifyingglass"
             case .queue: "tray.and.arrow.down"
-            case .imported: "checkmark.circle"
             case .shared: "books.vertical"
             }
         }
@@ -19,6 +18,7 @@ struct MacImporterView: View {
 
     @Environment(HarvestModel.self) private var harvest
     @Environment(MacKitchenStore.self) private var kitchen
+    @Environment(MacRecipeFolderInbox.self) private var recipeInbox
     @State private var sharedCatalogue = MacPublicRecipeSync.shared
     @State private var sharedQuery = ""
     @State private var sharedVisibleLimit = 80
@@ -262,7 +262,6 @@ struct MacImporterView: View {
         case .sites: sitePage
         case .search: searchPage
         case .queue: queuePage
-        case .imported: importedPage
         case .shared: sharedCataloguePage
         }
     }
@@ -357,7 +356,7 @@ struct MacImporterView: View {
                 Button("Add Sites", systemImage: "plus") { showSiteSheet = true }
                     .buttonStyle(.borderedProminent)
             }
-            if step == .imported {
+            if step == .shared {
                 Menu("Options", systemImage: "ellipsis.circle") {
                     Button("Export Existing Recipes", systemImage: "doc.badge.arrow.up") { showPortable = true }
                 }
@@ -373,8 +372,7 @@ struct MacImporterView: View {
         case .sites: "Scan recipe websites, then choose what to queue."
         case .search: "Find recipes across all your scanned sites."
         case .queue: "Import in batches. Your waiting links stay here when you close the app."
-        case .imported: "Find recipes published to Stocked and your existing saved recipes."
-        case .shared: "The approved recipes everyone can browse in Stocked."
+        case .shared: "Every recipe in Stocked, including the ones you imported."
         }
     }
 
@@ -556,6 +554,9 @@ struct MacImporterView: View {
                 Text("The first link needs review. Use a public HTTPS recipe address without extra parameters, or move a different recipe to the front.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            // The drop-folder card lived only in the Import Center, which this importer-only
+            // app never presents, so Oaklyn batches could not be reviewed. Show it with the queue.
+            MacRecipeFolderInboxView()
             HStack {
                 Button("Check iPhone and iPad Imports", systemImage: "iphone.and.arrow.forward") {
                     Task { await refreshMobileLinks() }
@@ -674,9 +675,77 @@ struct MacImporterView: View {
         let active: Bool
     }
 
+    /// One Shared Catalogue list: this Mac's imports first, then the catalogue feed.
+    private enum CatalogueRow: Identifiable {
+        case imported(RecipeDraft), shared(MacApprovedCatalogueRecipe)
+        var id: String {
+            switch self {
+            case .imported(let recipe): "imported-" + recipe.id.uuidString
+            case .shared(let entry): "shared-" + entry.catalogueID
+            }
+        }
+    }
+
+    /// Imports the catalogue feed has not echoed back yet, so no recipe is listed twice.
+    private var importedCatalogueRecipes: [RecipeDraft] {
+        let entries = sharedCatalogue.catalogueRecipes
+        let ids = Set(entries.map(\.catalogueID))
+        let urls = Set(entries.compactMap { $0.recipe.sourceURL })
+        return completedRecipes.filter { recipe in
+            if let id = harvest.linkedShares[recipe.id]?.catalogueID, ids.contains(id) { return false }
+            return !urls.contains(recipe.source.url) && !(recipe.source.canonicalURL.map(urls.contains) ?? false)
+        }
+    }
+
+    private func importedMatches(_ query: String) -> [RecipeDraft] {
+        guard !query.isEmpty else { return importedCatalogueRecipes }
+        return importedCatalogueRecipes.filter { recipe in
+            recipe.title.localizedCaseInsensitiveContains(query)
+                || recipe.source.host.localizedCaseInsensitiveContains(query)
+                || recipe.cuisines.contains { $0.localizedCaseInsensitiveContains(query) }
+                || recipe.ingredientSections.contains { $0.items.contains { $0.raw.localizedCaseInsensitiveContains(query) } }
+        }
+    }
+
+    private func isShared(_ recipe: RecipeDraft) -> Bool {
+        harvest.linkedShares[recipe.id]?.sharedAt != nil || harvest.importerShares[recipe.id]?.sharedAt != nil
+    }
+
+    private func catalogueRow(_ row: CatalogueRow) -> some View {
+        Button {
+            switch row {
+            case .imported(let recipe): openRecipe(recipe)
+            case .shared(let entry): sharedDetail = entry
+            }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    switch row {
+                    case .imported(let recipe):
+                        Text(recipe.title).fontWeight(.medium)
+                        Text(recipe.source.host).font(.caption).foregroundStyle(.secondary)
+                    case .shared(let entry):
+                        Text(entry.recipe.title).fontWeight(.medium)
+                        if let source = entry.recipe.sourceName, !source.isEmpty {
+                            Text(source).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Spacer()
+                if case .imported(let recipe) = row {
+                    Text(isShared(recipe) ? "Imported · Shared" : "Imported · Not Shared")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+             .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
     private var sharedCataloguePage: some View {
         let query = sharedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = query.isEmpty ? sharedCatalogue.catalogueRecipes : sharedMatches
+        let searching = !query.isEmpty && query != sharedAppliedQuery
+        let shared = query.isEmpty ? sharedCatalogue.catalogueRecipes : sharedMatches
+        let visible: [CatalogueRow] = searching ? [] : importedMatches(query).map(CatalogueRow.imported) + shared.map(CatalogueRow.shared)
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 TextField("Search the Shared Catalogue", text: $sharedQuery)
@@ -690,27 +759,18 @@ struct MacImporterView: View {
                 if sharedCatalogue.isSyncing { ProgressView().controlSize(.small) }
                 Text(sharedCatalogue.status).font(.caption).foregroundStyle(.secondary)
             }
-            if !query.isEmpty && query != sharedAppliedQuery {
+            if searching {
                 ProgressView("Searching the Shared Catalogue")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if visible.isEmpty {
                 ContentUnavailableView(
                     query.isEmpty ? "No Shared Recipes Cached" : "No Matching Shared Recipes",
                     systemImage: "books.vertical",
-                    description: Text(query.isEmpty ? "Refresh to check the shared catalogue." : "Try a recipe name or another ingredient.")
+                    description: Text(query.isEmpty ? "Import recipes from Queue, or refresh to check the shared catalogue." : "Try a recipe name or another ingredient.")
                 )
             } else {
-                List(Array(visible.prefix(sharedVisibleLimit)), id: \.catalogueID) { entry in
-                    Button { sharedDetail = entry } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(entry.recipe.title).fontWeight(.medium)
-                            if let source = entry.recipe.sourceName, !source.isEmpty {
-                                Text(source).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                         .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                }.listStyle(.inset)
+                List(Array(visible.prefix(sharedVisibleLimit))) { row in catalogueRow(row) }
+                    .listStyle(.inset)
                 if visible.count > sharedVisibleLimit {
                     Button("Show More") { sharedVisibleLimit += 80; sharedCatalogue.noteLinkedBrowse() }
                     Text("Showing \(min(sharedVisibleLimit, visible.count)) of \(visible.count)")
@@ -762,33 +822,6 @@ struct MacImporterView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
              .padding(24)
         }.frame(width: 540, height: 470)
-    }
-
-    private var importedPage: some View {
-        Group {
-            if completedRecipes.isEmpty {
-                ContentUnavailableView("No Shared Recipes Yet", systemImage: "book", description: Text("Imported recipes appear here once they are in the shared catalogue."))
-            } else {
-                List {
-                    ForEach(completedRecipes) { recipe in
-                        HStack {
-                            Button {
-                                openRecipe(recipe)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(recipe.title).fontWeight(.medium)
-                                    Text(recipe.source.host).font(.caption).foregroundStyle(.secondary)
-                                }.frame(maxWidth: .infinity, alignment: .leading)
-                            }.buttonStyle(.plain)
-                            Spacer()
-                            Text(harvest.linkedShares[recipe.id]?.sharedAt != nil || harvest.importerShares[recipe.id]?.sharedAt != nil
-                                 ? "Shared" : "Not Shared")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }.padding(.vertical, 4)
-                    }
-                }.listStyle(.inset)
-            }
-        }.padding(24)
     }
 
     @MainActor
@@ -846,6 +879,10 @@ struct MacImporterView: View {
                 }
                 ForEach(Array(recipe.warnings.enumerated()), id: \.offset) { _, warning in
                     Label(warning, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(recipe.standards.failedRequired) { check in
+                    Label([check.label, check.detail].compactMap { $0 }.joined(separator: ": "), systemImage: "xmark.circle")
+                        .font(.callout).foregroundStyle(.red)
                 }
                 Label(catalogueStatus(recipe),
                       systemImage: harvest.linkedShares[recipe.id]?.sharedAt != nil ? "checkmark.circle" : "clock")
@@ -932,9 +969,8 @@ struct MacImporterView: View {
         switch step {
         case .sites: sites.count
         case .search: searchResults.count
-        case .queue: harvest.queuedURLCount + unresolvedRecipes.count
-        case .imported: completedRecipes.count
-        case .shared: sharedCatalogue.catalogueRecipes.count
+        case .queue: harvest.queuedURLCount + unresolvedRecipes.count + recipeInbox.queue.count
+        case .shared: sharedCatalogue.catalogueRecipes.count + importedCatalogueRecipes.count
         }
     }
 

@@ -94,7 +94,8 @@ enum HarvestCloudSync {
     /// A linked record is not eligible for delivery until this importer has a cached,
     /// meaningful photo from the publisher. Only metadata, never the photo, is sent.
     static func verifiedLinkedPayload(for draft: RecipeDraft) -> [String: Any]? {
-        guard let row = linkedPayload(for: draft), let image = draft.image,
+        // The standards checklist (title, ingredients and amounts, method, clean text, photo) gates sharing.
+        guard draft.standards.requiredPassed, let row = linkedPayload(for: draft), let image = draft.image,
               MacRecipeImagePolicy.isLikelyRecipeImageURL(image.originalURL, sourceURL: draft.source.url),
               let path = image.localPath else { return nil }
         let file = URL(fileURLWithPath: path)

@@ -191,9 +191,18 @@ actor CrawlCoordinator {
         }
 
         // ---- Ingredients ---------------------------------------------------
+        // Publisher text often arrives HTML-escaped ("Mac &amp; Cheese", "don&#39;t").
+        let plainIngredients = parsed.ingredientSections.map { section in
+            IngredientSection(name: section.name.map(RecipeText.plain), items: section.items.map {
+                var item = $0
+                item.raw = RecipeText.plain(item.raw)
+                item.name = item.name.map(RecipeText.plain)
+                return item
+            })
+        }
         let ingredientSections = settings.parseIngredientStructure
-            ? ingredientParser.parseSections(parsed.ingredientSections)
-            : parsed.ingredientSections
+            ? ingredientParser.parseSections(plainIngredients)
+            : plainIngredients
 
         // ---- Assemble ------------------------------------------------------
         let canonical = parsed.canonicalURL
@@ -203,8 +212,8 @@ actor CrawlCoordinator {
         let host = page.finalURL.host?.lowercased() ?? source.domains.first ?? "unknown"
 
         var draft = RecipeDraft(
-            title: parsed.title,
-            summary: parsed.summary,
+            title: RecipeText.plain(parsed.title),
+            summary: parsed.summary.map(RecipeText.plain),
             source: HarvestSource(
                 url: URLSafety.normalized(page.finalURL).absoluteString,
                 canonicalURL: canonical,
@@ -218,7 +227,9 @@ actor CrawlCoordinator {
             ),
             image: image,
             ingredientSections: ingredientSections,
-            instructionSections: parsed.instructionSections,
+            instructionSections: parsed.instructionSections.map {
+                InstructionSection(name: $0.name.map(RecipeText.plain), steps: $0.steps.map(RecipeText.plain).filter { !$0.isEmpty })
+            },
             yield: parsed.yield,
             servings: parsed.servings ?? nativeParser.servings(from: parsed.yield),
             times: parsed.times.normalized(),

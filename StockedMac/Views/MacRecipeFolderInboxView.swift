@@ -49,6 +49,11 @@ struct MacRecipeFolderInboxView: View {
 
     @ViewBuilder private var controls: some View {
         Button(inbox.isConfigured ? "Change folder…" : "Choose folder…") { chooseFolder() }
+        if !inbox.isConfigured, MacRecipeFolderInbox.oaklynInboxURL != nil {
+            // One confirmation in the system panel grants the sandbox access to Oaklyn's inbox.
+            Button("Connect Oaklyn inbox…") { chooseFolder(startingAt: MacRecipeFolderInbox.oaklynInboxURL) }
+                .help("Oaklyn Recipe Scout finds recipes on this Mac and leaves verified batches here for review.")
+        }
         if inbox.isConfigured {
             Button(inbox.isPaused ? "Resume" : "Pause") { inbox.togglePause() }
             Button("Scan now") { Task { await inbox.scanNow() } }.disabled(inbox.isScanning)
@@ -57,12 +62,15 @@ struct MacRecipeFolderInboxView: View {
         if inbox.isScanning { ProgressView().controlSize(.small) }
     }
 
-    private func chooseFolder() {
+    private func chooseFolder(startingAt directory: URL? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.message = "Choose a small folder for recipe files or exported recipe archives. Files are queued for review, never imported automatically."
+        panel.directoryURL = directory
+        panel.message = directory == nil
+            ? "Choose a small folder for recipe files or exported recipe archives. Files are queued for review, never imported automatically."
+            : "Select “Stocked Recipe Inbox” and click Open. Oaklyn's recipe batches are queued here for review, never imported automatically."
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         do { try inbox.choose(folder); message = nil }
         catch { message = error.localizedDescription }

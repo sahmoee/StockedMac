@@ -1053,8 +1053,16 @@ nonisolated extension RecipeDraft {
     /// The Stocked standards checklist for this draft.
     var standards: StandardsReport {
         let title = self.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ingredientCount = ingredientSections.flatMap(\.items).count
-        let stepCount = instructionSections.flatMap(\.steps).filter { !$0.isEmpty }.count
+        let items = ingredientSections.flatMap(\.items).filter { !$0.raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let ingredientCount = items.count
+        let steps = instructionSections.flatMap(\.steps).filter { !$0.isEmpty }
+        let stepCount = steps.count
+        let titleProblem = RecipeText.titleProblem(title)
+        let measured = items.filter { !RecipeText.needsNoAmount($0.raw) }
+        let unmeasured = measured.filter {
+            $0.quantity == nil && $0.quantityText?.nilIfBlank == nil && !RecipeText.startsWithAmount($0.raw)
+        }.count
+        let markedUp = ([title] + items.map(\.raw) + steps).filter(RecipeText.hasMarkup).count
         let attribution = SourceAttribution.displayName(
             host: source.host, sourceName: source.attribution, author: source.author
         )
@@ -1063,15 +1071,28 @@ nonisolated extension RecipeDraft {
         return StandardsReport(checks: [
             StandardsCheck(
                 label: "Titled like a recipe",
-                passed: title.count >= 3 && title.count <= 120,
+                passed: titleProblem == nil,
                 required: true,
-                detail: title.isEmpty ? "No title" : nil
+                detail: titleProblem
             ),
             StandardsCheck(
                 label: "Has ingredients",
-                passed: ingredientCount >= 1,
+                passed: ingredientCount >= 2,
                 required: true,
                 detail: "\(ingredientCount) found"
+            ),
+            StandardsCheck(
+                label: "Ingredient amounts listed",
+                // Lines like "salt to taste" need no amount; most of the rest must have one.
+                passed: unmeasured * 2 <= measured.count,
+                required: true,
+                detail: unmeasured == 0 ? nil : "\(unmeasured) of \(measured.count) have no amount"
+            ),
+            StandardsCheck(
+                label: "No leftover web code",
+                passed: markedUp == 0,
+                required: true,
+                detail: markedUp == 0 ? nil : "\(markedUp) lines contain HTML"
             ),
             StandardsCheck(
                 label: "Has a method",
@@ -1116,6 +1137,85 @@ nonisolated extension RecipeDraft {
                 detail: nil
             ),
         ])
+    }
+}
+
+// MARK: - Recipe text quality
+
+/// Publisher text cleanup and the text rules behind the standards checklist.
+nonisolated enum RecipeText {
+    private static let markup = try! NSRegularExpression(
+        pattern: #"<[a-z/!][^>]*>|&(#[0-9]{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,8});"#, options: .caseInsensitive)
+    private static let entity = try! NSRegularExpression(
+        pattern: #"&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,8});"#)
+    private static let named: [String: String] = [
+        "amp": "&", "quot": "\"", "apos": "'", "lt": "<", "gt": ">", "nbsp": " ",
+        "rsquo": "\u{2019}", "lsquo": "\u{2018}", "rdquo": "\u{201D}", "ldquo": "\u{201C}",
+        "ndash": "\u{2013}", "mdash": "\u{2014}", "hellip": "\u{2026}", "deg": "\u{00B0}", "times": "\u{00D7}",
+        "frac12": "\u{00BD}", "frac14": "\u{00BC}", "frac34": "\u{00BE}", "frac13": "\u{2153}", "frac23": "\u{2154}",
+        "eacute": "\u{00E9}", "egrave": "\u{00E8}", "ntilde": "\u{00F1}", "ccedil": "\u{00E7}", "uuml": "\u{00FC}",
+        "reg": "\u{00AE}", "trade": "\u{2122}", "copy": "\u{00A9}",
+    ]
+    private static let amount = try! NSRegularExpression(
+        pattern: #"^\s*[-•*–]?\s*(\d|[¼½¾⅓⅔⅛⅜⅝⅞⅕⅖⅗⅘⅙⅚]|(an?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|half|dozen|several|few|couple)\b)"#,
+        options: .caseInsensitive)
+    private static let noAmount = try! NSRegularExpression(
+        pattern: #"to taste|as (needed|desired)|for (garnish|serving|frying|greasing|dusting|brushing|drizzling|topping|the pan)|optional|pinch|dash|splash|handful|sprinkl|:\s*$|^\s*((kosher |sea )?salt|(freshly ground )?(black )?pepper|salt and (black )?pepper|ice|water)\s*$"#,
+        options: .caseInsensitive)
+
+    private static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    static func hasMarkup(_ text: String) -> Bool { matches(markup, text) }
+    static func startsWithAmount(_ line: String) -> Bool { matches(amount, line) }
+    static func needsNoAmount(_ line: String) -> Bool { matches(noAmount, line) }
+
+    /// Tags removed and entities decoded (twice, for double-escaped feeds), whitespace collapsed.
+    static func plain(_ raw: String) -> String {
+        guard raw.contains("&") || raw.contains("<") else { return raw }
+        var text = raw.replacingOccurrences(of: #"<[a-zA-Z/!][^>]*>"#, with: " ", options: .regularExpression)
+        for _ in 0..<2 where text.contains("&") { text = decodedEntities(text) }
+        return text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodedEntities(_ text: String) -> String {
+        let source = text as NSString
+        var result = ""
+        var cursor = 0
+        for match in entity.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let body = source.substring(with: match.range(at: 1))
+            var replacement: String?
+            if body.hasPrefix("#") {
+                let digits = body.dropFirst()
+                let hex = digits.first == "x" || digits.first == "X"
+                replacement = (hex ? UInt32(digits.dropFirst(), radix: 16) : UInt32(digits))
+                    .flatMap(Unicode.Scalar.init).map { String(Character($0)) }
+            } else {
+                replacement = named[body] ?? named[body.lowercased()]
+            }
+            result += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            result += replacement ?? source.substring(with: match.range)
+            cursor = match.range.location + match.range.length
+        }
+        return result + source.substring(from: cursor)
+    }
+
+    /// Why a title would not read as a recipe name in Stocked, or nil when it is fine.
+    static func titleProblem(_ raw: String) -> String? {
+        let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = title.lowercased()
+        if title.isEmpty { return "No title" }
+        if title.count < 3 || title.count > 120 { return "Title is \(title.count) characters" }
+        if hasMarkup(title) { return "Title contains HTML" }
+        if lower.contains("http") || lower.contains("www.") || title.contains(" | ") { return "Title contains a web address or site name" }
+        // A URL slug ("First-rolls") but not a hyphenated name ("Jell-O").
+        if title.range(of: #"^\S+-[a-z]\S*$"#, options: .regularExpression) != nil { return "Title looks like a web address" }
+        if ["recipe", "recipes", "untitled", "home", "print", "jump to recipe", "page not found"].contains(lower) {
+            return "Title is not a recipe name"
+        }
+        return nil
     }
 }
 

@@ -371,4 +371,16 @@ final class LinkedSourceCompletionTests: XCTestCase {
         let rows = await store.rowCount()
         XCTAssertEqual(rows, 2)
     }
+
+    func testFailedWalkIsRetriedWithoutWaitingTheFullInterval() async throws {
+        let store = LinkedSourceStore(directory: folder)
+        let fake = FakePublisher()
+        let origin = URL(string: "https://worker.example.test")!
+        fake.set("https://worker.example.test/stocked/harvest/linked-recipes?pageSize=100", .init(status: 500, mime: "application/json"))
+        _ = try? await LinkedCatalogueWalker.walk(origin: origin, store: store, fetch: fake.fetch, pageDelay: .zero)
+        let complete = await store.lastWalkAt()
+        let attempted = await store.lastWalkAttemptAt()
+        XCTAssertNil(complete, "only a complete walk starts the six-hour wait")
+        XCTAssertNotNil(attempted)
+    }
 }

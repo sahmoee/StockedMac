@@ -1101,7 +1101,10 @@ final class HarvestModel {
                     queueLinkedShare(draft.id, catalogueID: catalogueID)
                     message = "Sharing: \(draft.title)"
                 } else {
-                    saveImporterReview(draft.id, reason: "Not shared yet. A public recipe needs ingredients, directions and a verified photo.")
+                    let missing = draft.standards.failedRequired.map(\.label)
+                    saveImporterReview(draft.id, reason: missing.isEmpty
+                        ? "Not shared yet. A public recipe needs a public source and a verified photo."
+                        : "Not shared yet. Needs: " + missing.joined(separator: ", ") + ".")
                     message = "Not shared: \(draft.title)"
                 }
             }

@@ -70,8 +70,10 @@ final class MacLinkedSourceCatalogueTests: XCTestCase {
         XCTAssertTrue(entry.recipe.sourceURL?.hasPrefix("https://www.foodnetwork.com/recipes/rolls-") == true)
         XCTAssertEqual(entry.recipe.instructions.count, 3)
         XCTAssertEqual(entry.recipe.collectionSavedByUser, false)
-        XCTAssertNotNil(LinkedPhotoVerifier.verifiedJPEG(try XCTUnwrap(entry.recipe.imageData)))
-        XCTAssertEqual(URL(string: entry.recipe.imageURL ?? "")?.isFileURL, true, "the photo shown is the local verified copy")
+        XCTAssertNil(entry.recipe.imageData, "list rows keep photo bytes on disk")
+        let shown = try XCTUnwrap(URL(string: entry.recipe.imageURL ?? ""))
+        XCTAssertTrue(shown.isFileURL, "the photo shown is the local verified copy")
+        XCTAssertNotNil(LinkedPhotoVerifier.verifiedJPEG(try Data(contentsOf: shown)))
         // Not written into the approved-originals cache or the kitchen library.
         let cache = try String(contentsOf: folder.appendingPathComponent("approved.json"), encoding: .utf8)
         XCTAssertFalse(cache.contains(entry.catalogueID))
@@ -149,11 +151,11 @@ extension MacLinkedSourceCatalogueTests {
         try F.jpeg(width: 800, height: 600).write(to: photo)
         func draft(_ slug: String, photoPath: String? = nil) -> RecipeDraft {
             let url = "https://www.allrecipes.com/recipe/" + slug
-            return RecipeDraft(title: slug, summary: "",
+            return RecipeDraft(title: slug.replacingOccurrences(of: "-", with: " "), summary: "",
                 source: HarvestSource(url: url, canonicalURL: nil, host: "www.allrecipes.com",
                                       author: nil, attribution: "Allrecipes"),
                 image: RecipeImage(originalURL: "https://www.allrecipes.com/images/" + slug + ".jpg", localPath: photoPath),
-                ingredientSections: [IngredientSection(name: nil, items: ["flour", "water"].map {
+                ingredientSections: [IngredientSection(name: nil, items: ["2 cups flour", "1 cup water"].map {
                     IngredientItem(raw: $0, quantity: nil, quantityText: nil, unit: nil,
                                    name: $0, preparation: nil, notes: nil)
                 })],

@@ -20,6 +20,8 @@ final class MacLinkedSourceCatalogue {
     nonisolated static let perBrowseBudget = 4
     nonisolated static let backgroundInterval: Duration = .seconds(30)
     nonisolated static let walkInterval: TimeInterval = 6 * 60 * 60
+    /// A failed walk (network, or the revision changing mid-walk while this Mac publishes) retries after this.
+    nonisolated static let walkRetryInterval: TimeInterval = 15 * 60
     /// An app launched as a unit-test host never walks the live linked route.
     nonisolated static let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     nonisolated static let origin = URL(string: "https://api.sowensstudios.com")!
@@ -51,6 +53,7 @@ final class MacLinkedSourceCatalogue {
         walkTask = Task { [weak self] in
             defer { self?.walkTask = nil }
             if let last = await store.lastWalkAt(), Date().timeIntervalSince(last) < Self.walkInterval { return }
+            if let tried = await store.lastWalkAttemptAt(), Date().timeIntervalSince(tried) < Self.walkRetryInterval { return }
             _ = try? await LinkedCatalogueWalker.walk(origin: Self.origin, store: store, fetch: fetch)
             await self?.reload()
             self?.startBackgroundFill()
@@ -67,7 +70,8 @@ final class MacLinkedSourceCatalogue {
 
     func reload() async {
         let store = self.store
-        let items = await store.completedRecipes()
+        // Photos stay on disk (shown by file URL); reading every one here cost ~840 MB per reload.
+        let items = await store.completedRecipes(includePhotoBytes: false)
         completed = items.map { Self.entry($0, photoFile: store.photoFile(for: $0.row.id)) }
         onChange?()
     }
@@ -125,7 +129,7 @@ final class MacLinkedSourceCatalogue {
         recipe.id = UUID(uuidString: String(row.id.prefix(32)).uuidFormatted) ?? UUID()
         recipe.instructions = item.completion.steps
         recipe.ingredients = row.ingredients.map { RecipeIngredient(name: $0, amount: "") }
-        recipe.imageData = item.photo
+        recipe.imageData = item.photo.isEmpty ? nil : item.photo
         // The photo shown is the verified local copy; nothing reloads it from the publisher.
         recipe.imageURL = photoFile?.absoluteString
         recipe.imageValidatedAt = item.completion.completedAt
